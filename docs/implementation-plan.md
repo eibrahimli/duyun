@@ -1,0 +1,484 @@
+# Project memory plugin Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build the Claude Code plugin described in the design: project memory that records decisions, delivers rules where they apply, ends them on time, keeps instructions clean, learns from verified fixes and blocks repeated violations.
+
+**Architecture:** A Python package in `solution/lib/project_memory/` holds all logic. Two thin POSIX launchers call it: `solution/hooks/run` for the seven hook events, and `solution/bin/project-memory`, the CLI Claude calls through Bash. Memory is Markdown in `<project>/.claude/project-memory/`; runtime state is ignored JSON in its `.state/` folder.
+
+**Tech Stack:** Python 3.9+ standard library (`unittest`, `json`, `re`, `shlex`, `fcntl`, `difflib`, `hashlib`, `subprocess` for read-only git), POSIX `sh`, Claude Code plugin hooks and skills.
+
+**Spec:** `docs/design.md` (approved). Read it before any task; `§` numbers refer to it.
+
+## Global Constraints
+
+- Work on branch `feat/project-memory`, created in Task 1; it is merged into `main` with a merge commit only when the person says so. Never amend, rebase, squash or force-push.
+- Commit at the end of each task: `git add` the task's files plus `.worklog/`; the message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Python ≥ 3.9 standard library only. Every module starts with `from __future__ import annotations`; no `match`, no `X | Y` outside annotations.
+- Before every commit both pass: `python3 -m unittest discover -s tests -t . -q` and `/usr/bin/python3 -m unittest discover -s tests -t . -q` (3.9.6).
+- No network, no model calls. The only subprocess is `git -C <root> --no-optional-locks …`, read-only, with env `PATH`, `HOME`, `LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`.
+- Environment variables read: `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT`, `PROJECT_MEMORY_SESSION`; `PATH` and `HOME` are passed to git. Nothing else.
+- Never open `transcript_path`, `.env*`, key or credential files, `CLAUDE.local.md` or user-level files.
+- Project root: hooks use `CLAUDE_PROJECT_DIR`, else the payload's `cwd`. The CLI uses `PROJECT_MEMORY_ROOT`, else `CLAUDE_PROJECT_DIR`, else the git top level of its working folder, else that folder.
+- Layout: `.claude/project-memory/{permanent.md,temporary.md,history.md}` and `.state/` holding `.gitignore` (`*`), `.lock` (store lock), `project.json`, `<session>.json` and `<session>.lock`. Lock order: session lock, then store lock.
+- Hooks never output `permissionDecision: "allow"`. Any internal error: exit 0, no output.
+- No file in the repo may match `./check`'s secret or personal-path patterns: secret formats in source are written as regex classes, test samples are assembled at runtime by `tests/helpers.fake_secret`, and test projects live in temporary folders.
+- Token budget: digest ≤ 12 lines; ≤ 3 rules per delivery; nudges one line.
+- Hook timeouts: `SessionStart` 10 s, `SessionEnd` 2 s, all others 5 s.
+
+## Review Focus
+
+1. **Shell commands the parser can't fully read** (unbalanced quotes, heredoc bodies, `bash -c`, env prefixes): nothing raises; heredoc bodies are never commands; an unparseable command yields no segments, so it never blocks. Tests in Task 4 and Task 12.
+2. **Memory files with git conflict markers or broken hand edits:** their entries never pause or block; one attention line names the file; nothing rewrites them; history still accepts appends. Tests in Task 2, Task 11 and Task 12.
+3. **Non-ASCII text, CRLF line endings, invalid UTF-8:** entries and instruction lines round-trip; in-place replacement keeps line endings. Tests in Task 2 and Task 7.
+4. **Paths outside the project** (absolute, `..`, symlinks, imports such as `@../x` or `@.env`): never matched, read or written. Tests in Task 4, Task 7 and Task 12.
+5. **No git, or a folder that is not a repository:** nothing crashes; commit falls back to `none`; `merged` conditions stay active with evidence `git unavailable`; rename suggestions are skipped. Tests in Task 6 and Task 11.
+
+---
+
+### Task 1: Branch, hook behaviour checks, design update
+
+**Files:**
+- Create: `.gitignore`
+- Modify: `docs/design.md` (§6, §10)
+- Scratch, never committed: `$SCRATCH/spike-plugin/`, `$SCRATCH/spike-project/` (`$SCRATCH` = the session scratchpad)
+
+- [ ] **Step 1:** `git switch -c feat/project-memory`. Create `.gitignore` with `.DS_Store`, `__pycache__/`, `*.pyc`.
+- [ ] **Step 2:** Build a throwaway plugin in `$SCRATCH/spike-plugin/`:
+  - `.claude-plugin/plugin.json`: `{"name": "spike"}`.
+  - `hooks/hooks.json`: `SessionStart`, `PreToolUse`, `PostToolUse` and `PostToolUseFailure` (matcher `Bash`), and `Stop`, each running `python3 "${CLAUDE_PLUGIN_ROOT}/log.py" <event>`.
+  - `log.py` appends one JSON line per call to `$SCRATCH/spike.log`: the event, the sorted payload key names (never values), `stop_hook_active`, whether `error` starts with `Exit code`, and whether `CLAUDE_PROJECT_DIR` is set. On `SessionStart` it appends `export SPIKE_VAR=ok` to `$CLAUDE_ENV_FILE` when set. On the first `Stop` of a session it prints `{"decision": "block", "reason": "spike: reply DONE"}`.
+  - `bin/spike-cli`: prints `spike-cli ran`, its arguments and the byte count of stdin.
+  - `skills/spike/SKILL.md`: `allowed-tools: Bash(spike-cli add:*)`; body: run `spike-cli add` with `{"rule": "x"}` on stdin through a quoted heredoc, then run `spike-cli end`.
+- [ ] **Step 3:** In an empty `$SCRATCH/spike-project/`, with the environment and flags `./try-plugin` uses, run
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false claude -p "Run the shell command false, then run: echo \$SPIKE_VAR" --setting-sources project,local --plugin-dir "$SCRATCH/spike-plugin" --allowedTools "Bash(false)" "Bash(echo:*)"`.
+  If `claude` refuses to start inside a Claude Code session, run it from a separate terminal.
+  Expected: `false` logs `PostToolUseFailure` (keys include `error`, `tool_input`, `tool_use_id`; `error` starts with `Exit code`) and no `PostToolUse`; `echo` logs `PreToolUse` and `PostToolUse` with `tool_use_id`; the reply contains `ok` and `DONE`; two `Stop` lines, the second with `stop_hook_active: true`.
+- [ ] **Step 4:** Same environment and flags, prompt `Use the spike skill.`, no `--allowedTools`. Expected: `spike-cli add` runs without approval and `spike-cli end` is refused. If the heredoc call is refused, retry with the JSON as one argument (`spike-cli add '{"rule": "x"}'`) and with `allowed-tools: Bash(spike-cli add *)`; keep what works.
+- [ ] **Step 5:** Update `docs/design.md`: in §10 replace the spike bullet with the confirmed facts (payload keys, `Stop` behaviour, the `allowed-tools` form and call style that work); in §6 add `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION` to the variables read, and the two `export` lines appended to `CLAUDE_ENV_FILE` to the write scope. If the env file does not reach Bash, say so: the CLI's root fallback and `until: session` → `date <today>` then apply.
+- [ ] **Step 6:** Commit `.gitignore docs/ .worklog/`: `docs: add approved design, implementation plan and hook checks`.
+
+### Task 2: Entry model and Markdown store
+
+**Files:**
+- Create: `solution/lib/project_memory/__init__.py` (empty), `solution/lib/project_memory/model.py`, `solution/lib/project_memory/store.py`
+- Create: `tests/__init__.py` (puts `solution/lib` first on `sys.path`), `tests/helpers.py`, `tests/test_store.py`
+
+**Interfaces:**
+- Produces:
+  - `model.Entry` dataclass: `id: str`, `title: str`, `kind: str`, `lifetime: str`, `why: str`, `by: str`, `at: str`, `commit: str = "none"`, `applies: str = "project"`, `requires: str = ""`, `until: str = ""`, `guard: str = ""`, `mode: str = "remind"`, `violations: int = 0`, `source: str = ""`, `verified: str = ""`, `ended: str = ""`, `replaced_by: str = ""`, `extra: dict[str, str] = field(default_factory=dict)`.
+  - `model.KINDS = ("decision", "lesson", "guard", "event")` (`event`: a history-only record of a replacement, removal, dismissal or exception; no lifetime and no `applies`); `model.LIFETIMES = ("permanent", "temporary")`; `model.MODES = ("remind", "block")`.
+  - `model.new_id(prefix: str, taken: set[str]) -> str` — prefix `d` permanent decision, `t` temporary entry, `l` lesson, `g` guard, `e` event; then `-` and 4 characters from `abcdefghijklmnopqrstuvwxyz234567` via `os.urandom`.
+  - `model.now_iso(now: Optional[datetime] = None) -> str` — local time with offset, to the minute: `2026-12-08T20:20+01:00`.
+  - `model.format_rule(e: Entry) -> str` → `- <title> — <why> (<by>, <at[:10]>) [<id>]`; the one renderer of rules for Claude.
+  - `store.MEMORY_DIR = ".claude/project-memory"`, `store.NAMES = ("permanent", "temporary", "history")`.
+  - `store.parse_entries(text: str) -> tuple[list[Entry], list[str]]` (entries, problems); `store.render_entries(name: str, entries: list[Entry]) -> str`; `store.load(root: str, name: str) -> tuple[list[Entry], list[str]]` (missing file → `([], [])`).
+  - `store.Store(root: str, timeout: float = 2.0)`: context manager holding the store lock; entering raises `LockTimeout`. `read(name) -> list[Entry]` raises `HasProblems` when the file has problems, so a damaged file is never rewritten; `write(name, entries) -> None` raises `ConcurrentEdit` when the file changed since `read`; `append(name, entries) -> None` appends rendered entries without parsing (used for history).
+  - `tests.helpers.TempProject(git: bool = True)`: context manager with `.root` (real path), `.write(rel, text)`, `.read(rel)`, `.commit(message) -> str` (short sha), `.git(*args) -> str`; repo-local git user `Test User`.
+  - `tests.helpers.fake_secret(kind: str) -> str` — kinds `anthropic`, `github`, `aws`, `slack`, `private_key`, `url_credentials`, `bearer`, `random`; assembled from fragments at runtime.
+  - `tests.helpers.hook_event(event: str, root: str, **fields) -> dict` — adds `session_id="s1"`, `transcript_path="/nonexistent"`, `cwd=root`, `hook_event_name=event`.
+
+File format, rendered exactly (`←` notes are not part of the file):
+
+```markdown
+# Permanent project rules                         ← "Temporary project rules", "Project rule history"
+
+<!-- Managed by project-memory. Hand edits are allowed; run `project-memory check` afterwards. -->
+
+### <title>
+- id: <id> · kind: <kind> · lifetime: <lifetime>   ← events: "- id: <id> · kind: event"
+- why: <why>
+- by: <by> · <at> · commit <commit>
+- applies: <applies>                               ← this line and those below only when set
+- requires: <requires>
+- until: <until>
+- guard: <guard> · <mode> · violations <n>
+- source: <source>
+- verified: <verified>
+- ended: <ended>
+- replaced by: <replaced_by>
+- <extra key>: <value>                             ← sorted by key
+```
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_store.py`:
+  - `test_round_trip`: an `Entry` with every field set and a title containing `ə`, `ş`, `ü` → `render_entries` → `parse_entries` gives an equal entry and no problems.
+  - `test_design_example_parses`: the §4 entry parses to `id="t-9m4d"`, `lifetime="temporary"`, ``guard="edit `src/pages/checkout/**`"``, `mode="remind"`, `violations=0`.
+  - `test_unknown_keys_preserved`: `- owner: web team` survives a round trip in `extra`.
+  - `test_conflict_markers_reported`: text containing `<<<<<<< HEAD` → no entries, a problem containing `merge conflict`.
+  - `test_missing_why_reported`, `test_duplicate_ids_reported`: the problem names the id and the field.
+  - `test_damaged_file_never_rewritten`: `Store.read` on a file with a problem raises `HasProblems`; the bytes are unchanged.
+  - `test_history_append`: `append` adds after the existing bytes, also when the file has problems.
+  - `test_event_renders_without_lifetime`: its first bullet is `- id: e-abcd · kind: event`.
+  - `test_format_rule`: `- Use pnpm — one lockfile (J. Doe, 2026-12-08) [d-7kq2]`.
+  - `test_write_creates_layout`: the first `write` creates the file and `.state/.gitignore` equal to `"*\n"`; no temporary files remain.
+  - `test_concurrent_edit_detected`: the file changes on disk between `read` and `write` → `ConcurrentEdit`.
+  - `test_parallel_writers_lose_nothing`: 8 processes each add one entry through `Store` → 8 entries, no problems.
+  - `test_lock_timeout`: another process holds the lock → `Store(root, timeout=0.1)` raises `LockTimeout`.
+  - `test_new_id`: matches `^d-[a-z2-7]{4}$`; never returns a taken id.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_store -v`. Expected: FAIL (`ModuleNotFoundError: project_memory.model`).
+- [ ] **Step 3:** Implement `model.py` and `store.py`. Lock: `fcntl.flock` on `.state/.lock`, `LOCK_EX | LOCK_NB` retried every 20 ms until `timeout`. `write`: compare the current bytes with those `read` saw (`ConcurrentEdit` on mismatch), write a temp file in the same folder, `fsync`, `os.replace`. `parse_entries` splits on `### ` headings, reads `- key: value` bullets, and splits the first, `by` and `guard` bullets on ` · `.
+- [ ] **Step 4:** Run both test commands from Global Constraints. Expected: PASS.
+- [ ] **Step 5:** Commit `solution/lib tests .worklog/`: `feat: add memory entry model and Markdown store`.
+
+### Task 3: Secret gate
+
+**Files:**
+- Create: `solution/lib/project_memory/secretgate.py`, `tests/test_secretgate.py`
+
+**Interfaces:**
+- Produces: `secretgate.find_secret(text: str) -> Optional[str]` — `None`, or one label: `token`, `private key`, `credentials in URL`, `secret assignment`, `credential value`, `high-entropy string`. The label never contains the value.
+
+Rules:
+- **Token formats** (`token`): every token pattern `./check` uses, bearer tokens included, plus Google `AIza` keys, Stripe secret and restricted keys, and JWTs (three base64url parts, the first starting `eyJ`).
+- **Private key** headers (`private key`).
+- **Credentials in a URL**: a user and a password before `@` after `scheme://` (`credentials in URL`).
+- **Assignment** `NAME=value`, `NAME: value` or `"NAME": "value"`, where `NAME` split on `_` and `-` has a part in `KEY TOKEN SECRET PASSWORD PASSWD PWD PASS PASSPHRASE CREDENTIAL CREDENTIALS AUTH DSN APIKEY`, or is `DATABASE_URL` or `CONNECTION_STRING`, and the value is secret-like (`secret assignment`).
+- **Keyword** `password`, `passwd`, `passphrase`, `secret`, `token`, `api key`, `access key`, `private key` or `credentials`, then `is`, `=`, `:` or `->`, then a secret-like value (`credential value`).
+- **Secret-like value:** ≥ 6 characters, no spaces, not a placeholder, and at least two of lowercase, uppercase, digit, symbol.
+- **High entropy** (`high-entropy string`): a run of letters and digits (any other character ends it) of ≥ 24 characters, with a digit share ≥ 15 % and Shannon entropy ≥ 3.7 bits per character; hex-only runs count only when ≥ 32 characters long and not exactly 40.
+- **Placeholders** never count: `<…>`, `${…}`, `$NAME`, `…`, runs of `x` or `*`, `changeme`, `example`, values starting `your-` or `your_`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `test_positives`: every `fake_secret(kind)`, plus `"DB_PASSWORD=" + "Sup3r" + "S3cret!"` and `"the staging password is " + "hunter" + "2"`, return a label; `fake_secret("random")` returns `high-entropy string`.
+  - `test_negatives` return `None`: `Use pnpm, not npm.`, ``tests need `STRIPE_KEY` from the team vault``, `API_KEY=<your key>`, `API_KEY=${API_KEY}`, `AUTHOR=jane`, `3f2a91c`, a 40-character hex sha, a UUID, `feature-JIRA-1234-add-login-flow-v2`, `src/components/ButtonGroup2.tsx`, `the token is stored in the vault`, `useMemoizedCallbackHandler2`, `2026-12-08T20:20+01:00`, `t-9m4d`.
+  - `test_label_never_contains_value`: for every positive, the planted value is not in the label.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_secretgate -v`. Expected: FAIL (module missing).
+- [ ] **Step 3:** Implement `find_secret`.
+- [ ] **Step 4:** Run both test commands, then `./check`. Expected: tests PASS; `./check` reports PASS for `no secrets` (other lines may fail until Task 16).
+- [ ] **Step 5:** Commit: `feat: add secret gate for everything the plugin saves`.
+
+### Task 4: Paths and shell command matching
+
+**Files:**
+- Create: `solution/lib/project_memory/patterns.py`, `tests/test_patterns.py`
+
+**Interfaces:**
+- Produces:
+  - `to_project_path(root: str, path: str) -> Optional[str]` — `realpath` of both, POSIX path relative to `root`; `None` outside it.
+  - `glob_match(pattern: str, rel_path: str) -> bool` — `**` any depth including none, `*` and `?` within a segment, `{a,b}`; a trailing `/` means `/**`; `dir/**` also matches `dir`.
+  - `Segment` dataclass: `tokens: list[str]`, `op: str` (operator before it: `""`, `&&`, `||`, `;`, `|`, `&`), `env: list[str]` (names of leading `NAME=value` assignments; values dropped).
+  - `split_commands(command: str) -> list[Segment]` — drops heredoc bodies and the wrappers `sudo`, `env`, `command`, `time`, `nohup`, `exec`; recurses into `bash|sh|zsh -c '<cmd>'`; `[]` when the command cannot be parsed.
+  - `Action` frozen dataclass `kind: str` (`edit` | `bash`), `pattern: str`; `parse_action(text: str) -> Action` (backticks stripped; `ValueError` when invalid).
+  - `match_tokens(pattern: list[str], tokens: list[str]) -> bool` — a `*` token matches zero or more tokens; any other token matches one token with `fnmatch.fnmatchcase`.
+  - `action_matches(action: Action, tool_name: str, tool_input: dict, root: str) -> bool` — `edit` against `Edit`/`Write` `file_path` and `NotebookEdit` `notebook_path`; `bash` against any segment of a `Bash` `command`.
+  - `requirement_matches(requirement: Action, tokens: list[str]) -> bool` — `match_tokens` with a trailing `*`, so `bash make lint` is met by `make lint --fix`.
+  - `requirement_in_chain(segments: list[Segment], index: int, requirement: Action) -> bool` — an earlier segment joined to `index` only by `&&` meets it.
+  - `is_catch_all(action: Action) -> bool` — `bash` patterns made only of `*` tokens; `edit` patterns made only of `*`, `**` and `/`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `test_glob_match`: (`src/generated/**`, `src/generated/a/b.ts`) True; (`src/generated/**`, `src/generated`) True; (`*.md`, `docs/a.md`) False; (`**/*.md`, `a.md`) True; (`src/**/*.{ts,tsx}`, `src/x/y.tsx`) True; (`src/pages/checkout/`, `src/pages/checkout/index.tsx`) True.
+  - `test_to_project_path`: absolute inside → relative; `../x` → `None`; a symlink pointing outside → `None`; spaces kept.
+  - `test_split_commands`: `make lint && git commit -m 'x; y'` → `["make","lint"]` with op `""` and `["git","commit","-m","x; y"]` with op `&&`; `FOO=1 sudo npm i` → tokens `["npm","i"]`, env `["FOO"]`; `bash -c 'npm install'` → `["npm","install"]`; `echo "unterminated` → `[]`; `cat > n.md <<'EOF'\nnpm install\nEOF\nls` → only `["cat",">","n.md"]` and `["ls"]`.
+  - `test_match_tokens`: (`npm *`, `npm install`) True; (`npm *`, `pnpm install`) False; (`npm *`, `npm`) True; (`git push * main *`, `git push origin main`) True; (`git push * main *`, `git push origin feature`) False; (`make lint`, `make lint-fix`) False.
+  - `test_action_matches`: `edit src/generated/**` matches `Edit` and `Write` on `<root>/src/generated/x.ts` and `NotebookEdit` on a notebook there; not `Read`; not a path outside the root.
+  - `test_requirements`: `requirement_matches` of `bash make lint` on `make lint --fix` True; `requirement_in_chain` True for `make lint && git commit -m x`, False with `;` or `||`.
+  - `test_is_catch_all`: `bash *`, `bash * *`, `edit **`, `edit **/*` True; `bash npm *`, `edit src/**` False.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_patterns -v`. Expected: FAIL (module missing).
+- [ ] **Step 3:** Implement. Heredocs: find delimiters with `<<-?\s*(['"]?)(\w+)\1` and drop the following lines up to the delimiter line; then tokenize with `shlex.shlex(command, posix=True, punctuation_chars=True)` and `whitespace_split = True`; a `ValueError` gives `[]`.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: add path globs and shell command matching`.
+
+### Task 5: Validation and duplicate detection
+
+**Files:**
+- Create: `solution/lib/project_memory/validate.py`, `solution/lib/project_memory/dedupe.py`, `tests/test_validate.py`, `tests/test_dedupe.py`
+
+**Interfaces:**
+- Consumes: `Entry` (Task 2), `find_secret` (Task 3), `parse_action`, `is_catch_all`, `match_tokens` (Task 4).
+- Produces:
+  - `validate.Invalid(ValueError)`.
+  - `validate.Scope` dataclass `kind: str, values: list[str]`; `parse_scope(text: str) -> Scope` — `project` | `paths <glob>, …` | `task <keyword>, …` | `moment <action>`; backticks stripped.
+  - `validate.Condition` dataclass `kind: str, args: list[str], evidence: Optional[Condition] = None`; `parse_until(text: str) -> Condition` — `date YYYY-MM-DD` | `merged <branch> [into <base>]` | `exists <path>` | `missing <path>` | `session [<id>]` | `confirm "<event>" [· evidence: <condition>]`; backticks stripped.
+  - `validate.validate_entry(entry: Entry) -> None` — raises `Invalid` whose message names the field.
+  - `dedupe.normalize(text: str) -> str`; `dedupe.compare(text: str, candidates: list[tuple[str, str]]) -> tuple[list[str], list[str]]` → (duplicate refs, overlapping refs).
+
+Checks in `validate_entry`: id format and prefix; kind, lifetime and mode values (`event` has no lifetime, `applies`, `until` or `guard`; a `lesson` is permanent); title 3–200 characters; `why` 1–300 (when empty, the message says to use `not stated` if no reason was given); `by` ≤ 80; `temporary` exactly when `until` is set, and `until` parses; `requires` only with a `moment` scope; `guard` parses, is not a catch-all and never matches `project-memory`; path globs relative and without `..`; `find_secret` on every text field → `Invalid("<field> contains a secret (<label>)")`.
+
+Duplicate: equal after `normalize` (lowercase; backticks, punctuation and extra spaces removed), or the same set of backticked spans and a `difflib.SequenceMatcher` ratio ≥ 0.9. Overlap, when not a duplicate: a shared backticked span, or Jaccard ≥ 0.5 on words of 3+ letters minus a short stopword list.
+
+- [ ] **Step 1: Write the failing tests:** the §4 example entry passes; one failing case per check, asserting the field name in the message; a `why` containing `fake_secret("github")` → message contains `secret` and not the value; `parse_until` for every form, including the §4 example with its backticks; `compare("Use pnpm, not npm.", [("CLAUDE.md:3", "Use pnpm not npm")])` → duplicates `["CLAUDE.md:3"]`; ``compare("Run `make test` before pushing", [("x", "Run `make lint` before pushing")])`` → no duplicate, overlap `["x"]`; `compare("Use pnpm for installs", [("CLAUDE.md:3", "Use yarn for installs")])` → overlap `["CLAUDE.md:3"]`; `compare("Run tests with make test", [("x", "Never edit vendor/")])` → `([], [])`.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_validate tests.test_dedupe -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement both modules.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: validate entries and detect duplicates`.
+
+### Task 6: Git helpers and end conditions
+
+**Files:**
+- Create: `solution/lib/project_memory/gitinfo.py`, `solution/lib/project_memory/conditions.py`, `tests/test_gitinfo.py`, `tests/test_conditions.py`
+
+**Interfaces:**
+- Consumes: `Condition` (Task 5).
+- Produces:
+  - `gitinfo.git(root: str, *args: str, timeout: float = 3.0) -> Optional[str]` — stripped stdout, `None` on any failure.
+  - `gitinfo.head(root) -> str` (short sha, or `"none"`); `user_name(root) -> str` (`""` when unset); `default_base(root) -> str` (`main`, else `master`, else `""`); `ref_exists(root, ref) -> bool`; `is_ancestor(root, ref, base) -> Optional[bool]`; `merge_commit_mentioning(root, branch, base) -> str` (short sha or `""`, fixed-string match); `renames(root, limit: int = 200) -> list[tuple[str, str, str]]` — `(sha, old, new)`, newest first, staged renames first with sha `staged`; `all_files(root) -> list[str]` — tracked plus untracked-not-ignored, or without git a walk of at most 20 000 files.
+  - `conditions.Verdict` dataclass `state: str` (`active` | `ended` | `confirm`), `evidence: str = ""`; `conditions.evaluate(cond: Condition, root: str, today: date) -> Verdict`.
+
+Rules: `date` ends when `today` is after it. `merged`: base defaults to `default_base`; branch an ancestor of base → `ended`, evidence `merged into <base> (<merge commit, or branch tip>)`; branch gone and a merge commit names it → `ended`; branch gone otherwise → `confirm`, evidence `branch <b> no longer exists`; no git → `active`, evidence `git unavailable`. `exists` and `missing` end when true. `session` is `active` here. `confirm` → `confirm` with its evidence's text when the evidence condition is `ended`, else `active`.
+
+- [ ] **Step 1: Write the failing tests:** in a `TempProject`: a branch merged with `--no-ff` → `ended`, evidence contains the merge commit's sha; unmerged → `active`; squash-merged then deleted → `confirm`; `confirm` whose evidence is met → `confirm`; date yesterday → `ended`, today → `active`; `exists` and `missing`; after a committed `git mv a.txt b.txt`, `renames` contains `(<sha>, "a.txt", "b.txt")`; a staged `git mv` appears with `staged`. In `TempProject(git=False)`: `head` → `"none"`, `merged` → `active` with `git unavailable`, `all_files` lists files by walking.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_gitinfo tests.test_conditions -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement both modules.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: add read-only git helpers and end conditions`.
+
+### Task 7: Instruction files, stale references, in-place replacement
+
+**Files:**
+- Create: `solution/lib/project_memory/instructions.py`, `solution/lib/project_memory/references.py`, `tests/test_instructions.py`, `tests/test_references.py`
+
+**Interfaces:**
+- Consumes: `to_project_path` (Task 4), `Entry` (Task 2); git data is passed in by callers.
+- Produces:
+  - `instructions.InstructionLine` dataclass `file: str, lineno: int, text: str, base: str, scoped: bool = False` — `text` without indent, list marker or trailing space; `base` is the folder its paths are relative to (`""` for root files and everything under `.claude/`, the folder of a nested `CLAUDE.md`); `scoped` for files under `.claude/rules/` whose front matter has `paths:`.
+  - `instructions.find_instruction_files(root: str, nested: bool = True) -> list[str]` — `CLAUDE.md`, `.claude/CLAUDE.md`, nested `CLAUDE.md` when `nested` (from `git ls-files`, else a walk skipping `.git node_modules .venv venv dist build vendor __pycache__ .claude/project-memory`, at most 5 000 folders), `.claude/rules/**/*.md`, `AGENTS.md` only when there is no `CLAUDE.md`, then `@path` imports to depth 4. Imports outside the project, and imports named `.env*`, `*.pem`, `*.key`, `id_*` or containing `credential` or `secret`, are skipped. Never `CLAUDE.local.md`.
+  - `instructions.read_lines(root: str, files: list[str]) -> list[InstructionLine]` — skips front matter, fenced code and HTML comments; decodes with `errors="replace"`; accepts CRLF.
+  - `instructions.replace_line(root: str, file: str, old: str, new: str) -> None` — only files named `CLAUDE.md` among `find_instruction_files`; `old` equals the `text` of exactly one line; keeps indent, list marker and line ending; atomic, with a content check; raises `NotFound`, `Ambiguous`, `Refused`.
+  - `references.RefSource` dataclass `where: str, text: str, base: str, since: str = ""` (`where` like `CLAUDE.md:12` or `[t-9m4d]`; `since` a commit, `""` for no limit); `sources_from_lines(lines) -> list[RefSource]`; `sources_from_entries(entries) -> list[RefSource]` (the title, `since` = the entry's commit).
+  - `references.Finding` dataclass `where, ref, problem, suggestion`; `references.extract_refs(text: str) -> list[tuple[str, str]]` (kinds `path`, `script`, `target`); `references.check_refs(root: str, sources: list[RefSource], renames: list[tuple[str, str, str]], files: list[str]) -> list[Finding]`.
+
+References: backticked spans and Markdown link targets. A path contains `/` or ends in a common source extension, has no spaces, is not a URL and has no glob characters; it resolves against `base`, then the root. Scripts: `npm run X`, `npm test`, `pnpm [run] X`, `yarn [run] X`, `bun run X`, skipping package-manager built-ins (`install i ci add remove uninstall update exec dlx init publish login version x create`), checked against `package.json` `scripts`. Targets: `make X`, checked against `^X\s*:` in `Makefile`. A missing path gets `renamed to <new> in <sha>` from `renames` newer than `since` (all of them when `since` is `""` or not listed), else `found at <path>` for a unique basename match in `files`.
+
+- [ ] **Step 1: Write the failing tests:** discovery order and the `AGENTS.md` fallback; an import inside the project is followed, `@../x` and `@.env` are not; front matter and fenced code skipped; `scoped` set for a rules file with `paths:`; a CRLF file with non-ASCII text and one invalid byte parses; `replace_line` keeps `- ` and `\r\n`; two identical lines → `Ambiguous`; `.claude/rules/a.md` and `CLAUDE.local.md` → `Refused`; ``extract_refs("Run `npm run test:unit` then `make lint`; see `scripts/deploy.sh`")`` → `[("script","test:unit"), ("target","lint"), ("path","scripts/deploy.sh")]`; a missing script → problem `missing script`; a committed rename → `renamed to bin/deploy.sh in <sha>`; a plain `mv` → `found at bin/deploy.sh`; globs and URLs never reported.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_instructions tests.test_references -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement both modules.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: read instruction files and detect stale references`.
+
+### Task 8: Guards from clear written rules
+
+**Files:**
+- Create: `solution/lib/project_memory/clearrules.py`, `tests/test_clearrules.py`
+
+**Interfaces:**
+- Consumes: `InstructionLine` (Task 7), `find_secret` (Task 3).
+- Produces: `clearrules.DerivedGuard` dataclass `file: str, lineno: int, text: str, guard: str, requires: str = ""`, with property `key` = `"w-"` + the first 8 hex digits of SHA-1 of `file + "\n" + text`; `clearrules.derive_guards(lines: list[InstructionLine]) -> list[DerivedGuard]`.
+
+Grammar, one sentence at a time (split on `.`, `;`, `!` or `?` followed by a space or the end):
+- Skip lines containing a secret, and sentences containing `unless`, `except`, `if`, `when`, `without`, `forget` or `hesitate`.
+- `never | do not | don't | must not | mustn't` + `edit | modify | change | touch | delete | remove` + exactly one backticked path → `edit <path>` (a folder → `<path>/**`), prefixed with `base` unless it already starts with it.
+- The same opener + `run | use | install` + exactly one backticked command → `bash <command> *`.
+- The same opener + `push` + `to` + one backticked branch → `bash git push * <branch> *`.
+- `` use `A` `` + `, not | instead of | rather than` + `` `B` `` → `bash B *`.
+- `` run `X` before committing | pushing | `Y` `` and `` before committing | pushing | `Y`, run `X` `` → guard `bash git commit *`, `bash git push *` or `bash Y *`, requires `bash X`.
+- Lines with `scoped` set give only `edit` guards.
+
+- [ ] **Step 1: Write the failing tests** (one assertion per row):
+
+| Line | Guard | Requires |
+|---|---|---|
+| ``Never edit files in `src/generated/`.`` | `edit src/generated/**` | |
+| ``Do not modify `package-lock.json`.`` | `edit package-lock.json` | |
+| ``Don't use `npm`; use `pnpm`.`` | `bash npm *` | |
+| ``Use `pnpm` instead of `npm`.`` | `bash npm *` | |
+| ``Run `make lint` before committing.`` | `bash git commit *` | `bash make lint` |
+| ``Never push to `main`.`` | `bash git push * main *` | |
+| ``Never edit `README.md`.`` in `api/CLAUDE.md` | `edit api/README.md` | |
+
+  Nothing derived from: ``Don't forget to run `make lint`.``, ``Never edit `config.yml` unless the schema changes.``, ``Prefer `pnpm` over `npm`.``, `Keep functions small.`, `Do not use mocks in integration tests.`, and ``Never run `npm`.`` in a scoped rules file.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_clearrules -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement `derive_guards`.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: derive guards from clear written rules`.
+
+### Task 9: Session state, cues and failure fingerprints
+
+**Files:**
+- Create: `solution/lib/project_memory/state.py`, `solution/lib/project_memory/cues.py`, `tests/test_state.py`, `tests/test_cues.py`
+
+**Interfaces:**
+- Consumes: `Segment` (Task 4).
+- Produces:
+  - `state.SessionState.open(root: str, session_id: str)` — context manager: takes `.state/<id>.lock` (flock, 1 s), loads `.state/<id>.json` (missing or corrupt → fresh), yields the state, and saves atomically on exit only when something changed. On lock timeout it yields a fresh state and saves nothing. Ids outside `[A-Za-z0-9_-]{1,100}` are replaced by their SHA-1.
+  - Fields: `prompt_seq: int`, `cue_seq: int`, `cue_kinds: list[str]`, `recorded_seq: int`, `stop_asked_seq: int`, `shown: dict[str, list[str]]` (agent key, `main` or the payload's `agent_id`, → rule keys), `req_done: dict[str, float]` (requirement pattern → time), `last_edit: float`, `failures: list[dict]` (`fp`, `exit`, `at`; last 20), `nudged: list[str]`, `pending: dict[str, list[str]]` (`tool_use_id` → rule keys; last 50), `pending_removed: dict[str, list[str]]` (`tool_use_id` → instruction lines an edit removes; last 20), `digest_ids: list[str]`, `cache: dict`.
+  - Methods: `was_shown(agent, key) -> bool`, `mark_shown(agent, keys) -> None`, `reset_shown() -> None`, `cached(name: str, paths: list[str], compute: Callable[[], Any]) -> Any` (recomputes when any path's `(mtime_ns, size)` changes; results JSON-serialisable).
+  - `state.ProjectState` — `.state/project.json`; `load(root)`, `save()`; callers hold the store lock. Fields: `last_digest_at: str`, `reported: dict[str, str]` (finding key → fingerprint), `allow_once: dict[str, float]` (rule key → expiry).
+  - `state.prune(root: str, max_age_days: int = 7) -> int` — deletes session `.json` and `.lock` files older than that; never `project.json`, `.lock` or `.gitignore`.
+  - `cues.detect(prompt: str) -> list[str]` — a subset of `decision`, `condition`, `correction`; whole words, case-insensitive.
+  - `cues.workflow_key(segment: Segment) -> Optional[str]`; `cues.fingerprint(segments: list[Segment]) -> Optional[str]`; `cues.related(failed: str, succeeded: str) -> bool`.
+
+Cue phrases. Decision: `from now on`, `going forward`, `always`, `never`, `don't`, `do not`, `we use`, `let's use`, `let's go with`, `we decided`, `we agreed`, `decided to`, `switch to`, `instead of`, `prefer`, `stop using`, `no longer`, `remember`. Condition: `until`, `for now`, `temporarily`, `for this session`, `today only`, `once it's merged`, `after the release`. Correction: `i told you`, `i already said`, `as i said`, `we said`, `that's wrong`, `not what i asked`, `you broke`, `should have`, `stop doing`, `you keep`, `did it again`. Never a cue: `never mind`, `don't worry`, `don't know`, `don't think`, `do not worry`.
+
+Workflow keys: the program, plus its subcommand when it has one, for `pytest`, `tox`, `nox`, `jest`, `vitest`, `mocha`, `go`, `cargo`, `npm`, `pnpm`, `yarn`, `bun`, `npx`, `make`, `just`, `gradle`, `./gradlew`, `mvn`, `tsc`, `eslint`, `ruff`, `flake8`, `mypy`, `black`, `prettier`, `alembic`, `docker compose`, `docker-compose`, `python -m <module>`, `python manage.py <command>`; leading env names are kept as `NAME=` (`DJANGO_SETTINGS_MODULE= pytest`). A fingerprint joins a command's workflow keys with ` && `. `related` is true when the fingerprints differ and share a word other than `npm pnpm yarn bun npx make just python python3 -m run docker compose`; so a test that fails and then passes after a code fix gives no nudge.
+
+- [ ] **Step 1: Write the failing tests:** state round trip; corrupt JSON → fresh; nothing written when nothing changed; two processes each incrementing `prompt_seq` 20 times through `open` → 40; session id `../../x` stays inside `.state/`; `prune` deletes a 10-day-old session file (`os.utime`) and keeps a new one and `project.json`; `cached` recomputes only after the file changes; `detect("Fix the login bug")` → `[]`; `detect("never mind, try again")` → `[]`; `detect("From now on use pnpm")` → `["decision"]`; `detect("Leave checkout alone until the redesign ships")` → `["condition"]`; `detect("I told you not to edit vendor")` contains `correction`; `workflow_key` gives `pytest` for `pytest -x`, `npm test` for `npm test`, `make test` for `make test`, `None` for `ls`; `related` is true for (`npm test`, `pnpm test`), (`pytest`, `python -m pytest`), (`make test`, `make db-up && make test`), (`pytest`, `DJANGO_SETTINGS_MODULE= pytest`) and false for (`pytest`, `pytest`), (`npm test`, `npm run build`).
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_state tests.test_cues -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement both modules.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: add session state, cues and failure fingerprints`.
+
+### Task 10: The `project-memory` CLI
+
+**Files:**
+- Create: `solution/lib/project_memory/cli.py`, `solution/lib/main.py`, `solution/bin/project-memory` (mode 755), `tests/test_cli.py`
+
+**Interfaces:**
+- Consumes: Tasks 2–9.
+- Produces:
+  - `cli.run(argv: list[str], stdin: str, env: dict[str, str], cwd: str) -> tuple[int, str]` — exit code and output.
+  - `solution/lib/main.py`: puts its own folder first on `sys.path`; on Python < 3.9 a hook exits 0 silently and the CLI prints `project-memory: Python 3.9 or newer is required` and exits 1; `main.py cli <args>` → `cli.run`; `main.py hook <event>` → `hooks.main(event)` (Task 11).
+  - `solution/bin/project-memory`: `#!/bin/sh`; without `python3` it prints `project-memory: python3 not found` to stderr and exits 1; else `exec python3 -I "$(dirname "$0")/../lib/main.py" cli "$@"`.
+
+Input is one JSON object: the argument after the subcommand when given, else stdin (`list` and `check` take none). Exit codes: 0 done, 2 invalid input, 3 duplicate or overlap, 1 anything else, including a memory file with problems (named in the output). `line` is the exact text of an instruction line, as `InstructionLine.text` gives it.
+
+| Subcommand | Input | Effect | Output |
+|---|---|---|---|
+| `add` | `rule`, `why`, `applies` (`project`), `until`, `requires`, `guard`, `by`, `distinct_from` (`[]`) | a decision in `temporary.md` when `until` is set, else in `permanent.md` | `added <id> to <file>` |
+| `learn` | `rule`, `why`, `verified`, `applies` | a lesson in `permanent.md`, `by` = `Claude (verified)` | `added <id> to permanent.md` |
+| `broke` | `id`, or `file` + `line`; `guard` and `requires` when the entry or line has none | violations + 1, mode `block`; for a line, a new `guard` entry with `source` = `<file> › "<line>"` | `violation recorded; <id> now blocks` |
+| `replace` | `target` (an `id`, or `{file, line}`), `rule`, `why` | an entry: the new one takes its place and the old one moves to history with `replaced by`; a line: `replace_line` plus an event | `replaced <ref>; old text moved to history` |
+| `end` | `id`, or `{file, line}`; `why` | an entry moves to history with `ended: <now> · <why>`; a line: an event dismissing its derived guard | `ended <ref>` |
+| `allow` | `id` or a derived key, `why` | `allow_once[key]` for 10 minutes, plus an event | `allowed once: <key>` |
+| `list` | — | active entries, one `format_rule` line each, plus ` · <applies>` | lines |
+| `check` | — | file problems, stale references, rules awaiting confirmation | lines, or `ok` |
+
+`by` defaults to `gitinfo.user_name`, else `person`; `at` = `model.now_iso()`; `commit` = `gitinfo.head`. `add`, `learn` and `replace` compare the new rule with active entries and instruction lines (refs `[<id>]` or `<file>:<lineno>`): a duplicate → exit 3; an overlap not in `distinct_from` → exit 3; both list the refs. `until: "session"` is stored as `session <PROJECT_MEMORY_SESSION>`, or as `date <today>` without it. Every write passes `validate_entry` and goes through `Store`; history only through `Store.append`. Event titles: `Replaced a line in <file>`, `Dismissed the guard for a line in <file>`, `Allowed [<key>] once`, and `Removed a line from <file> (direct edit)` (Task 13); `source` = `<file> › "<old line>"`, `replaced by` = the new line.
+
+- [ ] **Step 1: Write the failing tests** (through `cli.run` in a `TempProject`): `add` writes an entry with `by` `Test User`, the HEAD sha and an `at` matching `^\d{4}-\d\d-\d\dT\d\d:\d\d[+-]\d\d:\d\d$`; JSON as an argument works like stdin; with `user.name` set empty in the repo, `by` is `person`; `until` → `temporary.md`; a `rule` containing `fake_secret("slack")` → exit 2, output has `secret` and not the value; a duplicate of a `CLAUDE.md` line → exit 3 naming `CLAUDE.md:<n>`; an overlap → exit 3, and 0 with `distinct_from`; `learn` → kind `lesson`; `broke` by id → `violations 1`, mode `block`; `broke` on a clear `CLAUDE.md` line → a `g-` entry with `source`; `replace` of an entry and of a `CLAUDE.md` line (changed in place, event in history); `end` moves an entry to history; `end` on a line records a dismissal; `allow` sets `allow_once`; `until: "session"` without the session variable → `date <today>`; `add` while `permanent.md` has conflict markers → exit 1 naming the file, bytes unchanged; `solution/bin/project-memory list` through `subprocess` with `PROJECT_MEMORY_ROOT` → exit 0.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_cli -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement `cli.py`, `main.py` and the launcher; `chmod 755 solution/bin/project-memory`.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: add the project-memory CLI`.
+
+### Task 11: Hook dispatcher: session start, prompts, stop, session end
+
+**Files:**
+- Create: `solution/lib/project_memory/hooks.py`, `solution/lib/project_memory/deliver.py`, `solution/hooks/run` (mode 755), `tests/test_deliver.py`, `tests/test_hooks_session.py`
+
+**Interfaces:**
+- Consumes: Tasks 2–10.
+- Produces:
+  - `deliver.digest(rules: list[Entry], ended: list[Entry], attention: list[str]) -> str` — `Project memory:`, then `Rules:`, `Ended since last session:` and `Needs attention:` (≤ 3) sections, ≤ 12 lines in all; when rules don't fit, the last rule line is `… and <n> more: project-memory list`; `""` when all three are empty.
+  - `deliver.match_task(entries, prompt) -> list[Entry]`, `deliver.match_path(entries, rel_path) -> list[Entry]`, `deliver.match_moment(entries, tool_name, tool_input, root) -> list[Entry]`.
+  - `hooks.handle(event: str, payload: dict, env: dict[str, str], now: datetime) -> Optional[dict]` — events `session-start`, `user-prompt-submit`, `pre-tool-use`, `post-tool-use`, `post-tool-use-failure`, `stop`, `session-end`; tool events return `None` until Task 12.
+  - `hooks.main(event: str) -> int` — reads stdin JSON, calls `handle`, prints `json.dumps(result)` when not `None`; any exception → 0, no output.
+  - `solution/hooks/run`: `#!/bin/sh`; `command -v python3 >/dev/null 2>&1 || exit 0`; `exec python3 -I "$(dirname "$0")/../lib/main.py" hook "$1"`.
+
+Behaviour (context goes out as `hookSpecificOutput` with `hookEventName` and `additionalContext`):
+- `session-start`: `prune`. Load the three files; each file with problems → one attention line naming it, and its entries are skipped. Temporary entries: `ended` → history with `ended: <now> · <evidence>`; `confirm` → attention `Rule [<id>] may have ended (<evidence>); ask the person before relying on it.` `session <id>` entries whose session state file is missing or older than 24 hours → history, `ended: <now> · session ended`. Cache `find_instruction_files` and `gitinfo.head` in `session.cache`. Stale references (instruction lines and active entries, with `gitinfo.renames` and `all_files`), persisted guards whose source line is gone or changed, and instruction files over 200 lines → attention, each once per fingerprint (`ProjectState.reported`, keyed by file content hash and `HEAD`), worded as a proposed fix: ``CLAUDE.md:12 refers to `scripts/deploy.sh`, which is missing (renamed to bin/deploy.sh in 3f2a91c). Propose replacing the line (project-memory replace).`` Digest rules: active `applies: project` entries except kind `guard`; ended: history entries ended after `last_digest_at`. Mark digest rules shown; save `digest_ids` and `last_digest_at`. Source `compact` → `reset_shown()` first; `resume` → only rules not in `digest_ids`, plus ended ones. With `CLAUDE_ENV_FILE` set, append `export PROJECT_MEMORY_ROOT=<root>` and `export PROJECT_MEMORY_SESSION=<id>`, values `shlex.quote`d. Output only when the digest is not empty.
+- `user-prompt-submit`: `prompt_seq += 1`; cues → `cue_seq = prompt_seq` and `cue_kinds`. Context: task-scoped rules not yet shown (≤ 3, then marked shown) and, with cues, `Project memory: this message may state a <kinds joined with " or ">. If it should outlast this session, record it (skill: remember).`
+- `stop`: `stop_hook_active` → `None`. When `cue_seq > recorded_seq` and `cue_seq != stop_asked_seq`: `stop_asked_seq = cue_seq`, return `{"decision": "block", "reason": "Project memory: the person's last message may have stated a <kinds>, and nothing was recorded. If it should outlast this session, record it now (skill: remember). Otherwise finish without comment."}`.
+- `session-end`: entries with `until: session <this id>` or a bare `session` → history, `ended: <now> · session ended`.
+
+- [ ] **Step 1: Write the failing tests:** with 20 project rules the digest has ≤ 12 lines and its rules end with `… and <n> more`; `guard` entries never appear in the digest; an ended rule is listed once under `Ended since last session`, then not again; the `confirm` attention line; a stale reference reported once, and again only after the file changes; a file with conflict markers gives one attention line and none of its entries; `compact` resets `shown`; `resume` lists only new rules; env-file lines written and quoted; an orphaned `session <id>` rule is ended; `user-prompt-submit` delivers a task rule once and adds the nudge only with cues; `stop` blocks once, never with `stop_hook_active`, never when `recorded_seq == cue_seq`; `session-end` ends only this session's rules; `hooks.main` with garbage stdin returns 0 and prints nothing; session start in `TempProject(git=False)` works; a read-only memory folder → no output, exit 0.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_deliver tests.test_hooks_session -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement `deliver.py`, the session events in `hooks.py`, and `hooks/run`; `chmod 755 solution/hooks/run`.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: add session, prompt, stop and end hooks`.
+
+### Task 12: Guards at tool time: violations and blocks
+
+**Files:**
+- Create: `solution/lib/project_memory/enforce.py`, `tests/test_enforce_guards.py`
+- Modify: `solution/lib/project_memory/hooks.py` (tool events)
+
+**Interfaces:**
+- Consumes: Tasks 2–11.
+- Produces: `enforce.Outcome` dataclass `decision: str = "none"` (`none` | `pause` | `block` | `ask`), `reason: str = ""`, `context: str = ""`; `enforce.pre_tool(root: str, session: SessionState, payload: dict, now: float) -> Outcome`; `enforce.post_tool(root, session, payload, now) -> Outcome`; `enforce.post_tool_failure(session, payload, now) -> None`. `hooks.handle` passes `now.timestamp()`, holds `SessionState.open` around each call, and takes the store lock (`timeout=0.5`) only to write.
+
+Rule keys are entry ids or derived guards' `key`. Guards come from active entries in files without problems, and from `derive_guards` over the cached instruction files (through `session.cached`), minus lines dismissed in history and lines already persisted as a `g-` entry (matched by `source`).
+
+`pre_tool`, in order (Task 13 adds steps 1 and 6):
+2. Candidates: guards whose action matches.
+3. Requirement already met (`req_done[requires] > last_edit`, or `requirement_in_chain`) → drop.
+4. Relevance, for the remaining candidates only: temporary → `conditions.evaluate`; `ended` → move to history and drop; `confirm` → mark. A persisted guard whose `source` line no longer exists unchanged → drop, with a context note once per session. A valid `allow_once` → consume and drop; if the lock times out, honour it without consuming.
+5. A candidate in mode `block`: marked `confirm` → `ask`, reason `Project rule [<key>] may have ended (<evidence>): <title>. Allow this action? If the rule no longer applies, ask Claude to end it.`; otherwise `block`, reason ``Blocked by project rule [<key>]: <title> — <why> (<by>, <date>; <source>). Broken <n> time(s) before. Run `<requires without "bash ">` first. To lift it, ask the person (project-memory end or allow).``, leaving out empty parts.
+7. Remind-mode candidates → `pending[tool_use_id] = keys`; `none`.
+
+`post_tool`:
+- Any tool with `pending[tool_use_id]` → violation. A stored guard: `violations += 1`, mode `block`. A derived guard: a new `g-` entry (`by: written rule`, `source: <file> › "<text>"`, `violations 1`, mode `block`, commit from the last `HEAD` in `session.cache`). On `LockTimeout` it stays pending. Context: `This action broke project rule [<key>]: <title> (<source>). Undo it unless the person asked for it; the next attempt will be blocked.`
+- `Edit`, `Write`, `NotebookEdit`: `last_edit = now`.
+- `Bash`: every known requirement a segment meets → `req_done[requires] = now`.
+
+Hook output: `pause` and `block` → `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": <reason>}}`; `ask` → the same with `"ask"`; `context` → `additionalContext` under the event's own `hookEventName`.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_enforce_guards.py`:
+  - ``Never edit `src/generated/`.`` in `CLAUDE.md`: the first `Edit` there → no decision; `post_tool` context contains `broke project rule`; `permanent.md` has a `g-` entry with `violations 1`; the second `Edit` → `deny` whose reason contains the line and `CLAUDE.md`.
+  - ``Run `make lint` before committing.``: `git commit -m x` without lint → allowed, violation recorded; the next commit → `deny` containing ``Run `make lint` first``; after a successful `make lint` → allowed; after a later `Edit` → required again; `make lint && git commit -m x` → allowed.
+  - A temporary block-mode rule whose branch is merged → no block, entry moved to history; a `confirm` rule whose evidence is met → `ask`.
+  - A persisted guard whose `CLAUDE.md` line changed → no block. `allow` → one action allowed, the next blocked.
+  - `pnpm install` never matches `bash npm *`; `npm install` inside a heredoc body never matches; `echo "unterminated` never blocks; a file outside the project never matches.
+  - Guards from a memory file with conflict markers never block.
+  - No output ever has `permissionDecision` `allow`.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_enforce_guards -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement `enforce.py` and wire the tool events in `hooks.handle`.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: record violations and block repeated ones`.
+
+### Task 13: Tool-time delivery, instruction edits and lessons
+
+**Files:**
+- Modify: `solution/lib/project_memory/enforce.py`, `solution/lib/project_memory/hooks.py`
+- Create: `tests/test_enforce_delivery.py`
+
+**Interfaces:**
+- Consumes: `enforce` and `Outcome` (Task 12); `fingerprint`, `related` (Task 9); `check_refs` (Task 7); `dedupe.compare` (Task 5).
+
+`pre_tool` additions:
+1. `Edit` or `Write` on an instruction file: build the file as it will be after the edit. An added line with a secret → `block`, reason `would write a secret (<label>) into <file>`. An added line that duplicates another instruction line or an active entry → `block`, reason `duplicates <ref>`. Otherwise the lines the edit removes go to `pending_removed[tool_use_id]`.
+6. Store rules not yet shown for this agent → `pause`, reason `Project memory, before this action:` plus ≤ 3 `format_rule` lines (a rule marked `confirm` adds ` — may have ended (<evidence>); ask the person`); mark them shown. Store rules here are `moment` rules and lessons whose action matches, `paths` rules for a `Write` that creates a file, and guards from the store. Derived guards never pause.
+
+`post_tool` additions:
+- `Read`: `paths` rules matching the file and not yet shown (≤ 3) → context; mark them shown.
+- `pending_removed[tool_use_id]` → one history event per line: `Removed a line from <file> (direct edit)`, `why: not recorded (direct edit)`. A `Write` that creates a `CLAUDE.md` adds it to the cached instruction files.
+- `Bash` whose first segment runs `project-memory` (by basename) with `add`, `learn`, `broke`, `replace`, `end` or `allow` → `recorded_seq = cue_seq`.
+- `Bash` whose fingerprint is `related` to a recorded failure, once per pair → context ``Project memory: `<failed>` failed earlier (exit <n>) and `<succeeded>` just worked. If this shows how the project must be run, record a lesson (skill: remember).``
+- `Bash` with an `mv`, `git mv`, `rm` or `git rm` segment → `check_refs` on the cached instruction lines, with renames taken from the command (no git); findings not yet reported this session → context.
+
+`post_tool_failure`: a `Bash` command with a workflow fingerprint → append `{fp, exit, at}`, `exit` from a leading `Exit code N` in `error`.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_enforce_delivery.py`:
+  - A store moment rule: paused once, not again; with its requirement already met → no pause. A lesson on `bash pytest *`: paused once.
+  - A `paths` rule: delivered on the first `Read` of a matching file only, never for other files; a `Write` creating a file in scope → paused once.
+  - Rules shown in the digest never pause; after `compact` they can.
+  - An instruction-file `Edit` adding `fake_secret("aws")` → `deny`, the reason without the value; adding a duplicate line → `deny`; replacing a line → one history event holding the old line.
+  - `npm test` fails, then `pnpm test` succeeds → one nudge; `pytest` fails, then succeeds → none.
+  - A successful `project-memory add` → `recorded_seq == cue_seq`; a failed one (through `post_tool_failure`) doesn't count.
+  - `mv scripts/deploy.sh bin/deploy.sh` while `CLAUDE.md` names the old path → context naming `CLAUDE.md` and `bin/deploy.sh`, once.
+  - After these runs no state file contains a full command line with its arguments, a prompt, or a secret value used in the test.
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_enforce_delivery -v`. Expected: FAIL.
+- [ ] **Step 3:** Implement the additions.
+- [ ] **Step 4:** Run both test commands. Expected: PASS.
+- [ ] **Step 5:** Commit: `feat: deliver scoped rules, check instruction edits, nudge lessons`.
+
+### Task 14: Plugin wiring, skill and contract tests
+
+**Files:**
+- Create: `solution/hooks/hooks.json`, `solution/skills/remember/SKILL.md`, `tests/test_contract.py`
+- Modify: `solution/.claude-plugin/plugin.json`
+
+**Interfaces:**
+- Consumes: `solution/hooks/run` (Task 11), `solution/bin/project-memory` (Task 10), the `allowed-tools` form and call style confirmed in Task 1.
+
+`hooks.json`: top-level `"hooks"`; per event one command hook, `sh "${CLAUDE_PLUGIN_ROOT}/hooks/run" <event-arg>`, with the timeouts from Global Constraints; matchers `PreToolUse` `Bash|Edit|Write|NotebookEdit`, `PostToolUse` `Read|Edit|Write|NotebookEdit|Bash`, `PostToolUseFailure` `Bash`.
+
+`SKILL.md` front matter: `name: remember`; `description: Record a project decision, rule, correction or verified fix so later sessions follow it. Use when the person states a lasting preference or constraint, sets a temporary rule with an end condition, corrects a repeated mistake, or a failure was fixed and verified.`; `allowed-tools` pre-approving `add`, `learn`, `broke`, `list` and `check`. Body, ≤ 60 lines: what to record and what not (one-off instructions); one example per subcommand in the confirmed call style; the `applies`, `until`, `requires` and `guard` syntax; on a correction, `broke` the rule when it is recorded or written, else `add` it with a `guard` and then `broke` it; secrets by name and location only, never values; never invent a `why`; `end`, `replace` and `allow` only when the person asks.
+
+`plugin.json` description: `Project memory for Claude Code: remembers decisions with who, when and why, applies rules where they belong, ends them when they stop being true, and blocks repeated violations.`
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_contract.py` (subprocess on `solution/hooks/run` in a `TempProject`): every event with a synthetic payload exits 0 and prints nothing or one JSON object with the documented keys; garbage stdin → exit 0, no output; `hooks.json` parses, has `hooks`, and names existing files; `hooks/run` and `bin/project-memory` are executable; the median of 5 `pre-tool-use` runs is under 150 ms (printed; the design target is 50 ms).
+- [ ] **Step 2:** Run `python3 -m unittest tests.test_contract -v`. Expected: FAIL (no `hooks.json`).
+- [ ] **Step 3:** Write `hooks.json`, `SKILL.md` and the `plugin.json` description.
+- [ ] **Step 4:** Run both test commands, `claude plugin validate solution`, and `git ls-files -s solution/hooks/run solution/bin/project-memory`. Expected: PASS; no validation errors; both files `100755`.
+- [ ] **Step 5:** Commit: `feat: wire hooks and the remember skill into the plugin`.
+
+### Task 15: Scenario runs with Claude Code
+
+**Files:**
+- Create: `tests/scenarios/make_sample.sh`, `tests/scenarios/run.sh` (both mode 755), `tests/scenarios/README.md`
+
+- [ ] **Step 1:** `make_sample.sh <folder>`: a git repo with `package.json` (scripts `test`, `lint`), a `Makefile` (`lint`, `test`), `src/generated/x.ts`, `src/pages/checkout/index.tsx`, `scripts/deploy.sh`, a `redesign-checkout` branch, and a `CLAUDE.md` with ``Use `yarn` for packages.``, ``Never edit `src/generated/`.``, ``Run `make lint` before committing.`` and ``Deploy with `scripts/deploy.sh`.``
+- [ ] **Step 2:** `run.sh <folder> <prompt> [allowed tool …]`: runs `claude -p` in `<folder>` with the environment and flags of `./try-plugin` and prints the reply; extra arguments go to `--allowedTools` and stand in for the person approving a prompt. Samples live in `$SCRATCH/samples/`, never in the repo. If `claude` refuses to start inside a Claude Code session, run it from a separate terminal.
+- [ ] **Step 3:** `README.md`: for each of S1–S13, the prompts per session, the steps between sessions (such as renaming `scripts/deploy.sh` or merging the branch), the pass check (a file to inspect or a reply to expect), and a control run with an unrelated task; a results table with 3 runs and the control per scenario, and the measured hook latency.
+- [ ] **Step 4:** Run every scenario 3 times from a fresh sample, each session fresh. A failure becomes a failing unit test in the owning module, then a fix; that scenario then reruns 3 times. Expected: 13 of 13 pass 3 of 3, and no control run shows the rule.
+- [ ] **Step 5:** Commit `tests/scenarios .worklog/` and any fixes: `test: add scenario runs and record results`.
+
+### Task 16: README and hand-in checks
+
+**Files:**
+- Modify: `README.md` (replace), `.claude-plugin/marketplace.json`
+
+- [ ] **Step 1:** Ask the person for the owner name or handle for `marketplace.json`, and whether to keep the plugin name `never-say-it-twice` (a new name changes both manifests).
+- [ ] **Step 2:** Replace `README.md`: what the plugin does (the six goals, one line each); install (`/plugin install <name> --marketplace <owner>/<repo>`); requirements (`python3` ≥ 3.9, `git`); what it writes where (the §4 table and the env-file lines); network calls: none; model calls: none; the secret policy; how to lift a block or end a rule; how to remove its files. The first line is not `# Never say it twice`.
+- [ ] **Step 3:** Run `./check`. Expected: no `FAIL`.
+- [ ] **Step 4:** Commit `README.md .claude-plugin/ .worklog/`: `docs: replace README with plugin documentation`.
