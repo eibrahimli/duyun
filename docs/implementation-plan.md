@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Work on branch `feat/project-memory`, created in Task 1; it is merged into `main` with a merge commit only when the person says so. Never amend, rebase, squash or force-push.
+- Each task gets its own branch, `task/<nn>-<a-few-words>` (Task 1: `task/01-hook-checks`), cut from `main`, or from the previous task's branch while that one is not merged yet. At the end of the task push the branch and open a pull request into `main` (into the previous task's branch when cut from it). The person merges; never merge, amend, rebase, squash or force-push.
 - Commit at the end of each task: `git add` the task's files plus `.worklog/`; the message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Python ≥ 3.9 standard library only. Every module starts with `from __future__ import annotations`; no `match`, no `X | Y` outside annotations.
 - Before every commit both pass: `python3 -m unittest discover -s tests -t . -q` and `/usr/bin/python3 -m unittest discover -s tests -t . -q` (3.9.6).
@@ -43,7 +43,7 @@
 - Modify: `docs/design.md` (§6, §10)
 - Scratch, never committed: `$SCRATCH/spike-plugin/`, `$SCRATCH/spike-project/` (`$SCRATCH` = the session scratchpad)
 
-- [x] **Step 1:** `git switch -c feat/project-memory`. Create `.gitignore` with `.DS_Store`, `__pycache__/`, `*.pyc`.
+- [x] **Step 1:** `git switch -c task/01-hook-checks` (first made as `feat/project-memory`, renamed). Create `.gitignore` with `.DS_Store`, `__pycache__/`, `*.pyc`.
 - [x] **Step 2:** Build a throwaway plugin in `$SCRATCH/spike-plugin/`:
   - `.claude-plugin/plugin.json`: `{"name": "spike"}`.
   - `hooks/hooks.json`: `SessionStart`, `PreToolUse`, `PostToolUse` and `PostToolUseFailure` (matcher `Bash`), and `Stop`, each running `python3 "${CLAUDE_PLUGIN_ROOT}/log.py" <event>`.
