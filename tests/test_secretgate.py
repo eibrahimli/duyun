@@ -409,16 +409,6 @@ class EnvValuesTest(unittest.TestCase):
             self.assertIsNone(find_secret("x " + pw, p.root))  # no .env at all
             os.makedirs(p.path(".env"))  # a folder named .env
             self.assertIsNone(find_secret("x " + pw, p.root))
-            p.write(".env.local", "DB_PASSWORD=" + pw + "\n")
-            os.chmod(p.path(".env.local"), 0)
-            try:
-                if not os.access(p.path(".env.local"), os.R_OK):  # root can still read it
-                    self.assertIsNone(find_secret("x " + pw, p.root))
-            finally:
-                os.chmod(p.path(".env.local"), 0o600)
-            p.write(".env.big", "DB_PASSWORD=" + pw + "\n" + "#" * (1024 * 1024 + 1))
-            os.remove(p.path(".env.local"))
-            self.assertIsNone(find_secret("x " + pw, p.root))  # over the size cap
             p.write(".env.bad", b"JUNK=\xff\xfe\nDB_PASSWORD=" + pw.encode() + b"\n")  # invalid UTF-8
             self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
 
@@ -515,8 +505,8 @@ class EnvValuesSecondReviewTest(unittest.TestCase):
             self.assertEqual(find_secret("x " + second, p.root), "value from .env")
             os.chmod(path, 0)
             try:
-                if not os.access(path, os.R_OK):
-                    self.assertIsNone(find_secret("x " + second, p.root))
+                if not os.access(path, os.R_OK):  # root can still read it
+                    self.assertEqual(find_secret("x " + second, p.root), "secret check failed")
                 os.chmod(path, 0o600)
                 self.assertEqual(find_secret("x " + second, p.root), "value from .env")
             finally:
@@ -556,13 +546,271 @@ class EnvValuesSecondReviewTest(unittest.TestCase):
                 find_secret("nothing here", p.root)
         self.assertEqual(out.getvalue() + err.getvalue(), "")
 
-    def test_non_string_text_raises_without_value(self) -> None:
+    def test_non_string_text_fails_closed(self) -> None:
         pw = self._pw()
         with TempProject(git=False) as p:
             p.write(".env", "DB_PASSWORD=" + pw + "\n")
-            with self.assertRaises(TypeError) as caught:
-                find_secret(pw.encode(), p.root)  # type: ignore[arg-type]
-            self.assertFalse(pw in str(caught.exception), "error holds the value")
+            self.assertEqual(find_secret(pw.encode(), p.root), "secret check failed")  # type: ignore[arg-type]
+            self.assertEqual(find_secret(None), "secret check failed")  # type: ignore[arg-type]
+
+
+def _seeded_pw(rng: random.Random) -> str:
+    return "Gh7" + _chars(rng, 9)
+
+
+class OneWordNamesTest(unittest.TestCase):
+    """Secret words inside a name written as one word (PGPASSWORD, DBPASS)."""
+
+    def test_one_word_names_caught(self) -> None:
+        rng = random.Random(20261215)
+        for name in ("PGPASSWORD", "DBPASS", "SECRETKEY", "AUTHTOKEN", "dbpassword", "SMTPPASS", "MYSQLPWD",
+                     "clientsecret", "ACCESSTOKEN", "REFRESH_ACCESSTOKEN", "APISECRETKEY", "SIGNINGKEY",
+                     "ldapPassphrase", "GH_AUTHTOKEN", "x-authtoken", "REDISPASSWD"):
+            pw = _seeded_pw(rng)
+            with self.subTest(name=name):
+                self.assertEqual(find_secret(name + "=" + pw), "secret assignment")
+                self.assertEqual(find_secret("export " + name + "='" + pw + "'"), "secret assignment")
+
+    def test_programming_names_with_values_pass(self) -> None:
+        for text in (
+            "TOKENIZER=bert-base-uncased", "tokenizer: AutoTokenizer", "TOKENIZER_PATH=./models/v2",
+            "secretary: Jane-Doe", "SECRETARIAT_URL=intranet-v2", "BYPASS_CACHE=on-demand",
+            "BYPASS=read-only", "COMPASS_HEADING=north-east", "monkey_patch: enabled-v2", "MONKEY=Patch-2",
+            "TURKEY=Ankara-06", "hockey_team: Red-Wings", "whiskey: Jack-Daniels", "author: Jane_Doe",
+            "AUTHOR_ID=user-42", "keyboard: US-intl", "passthrough: read-only", "passenger_count: 2-4",
+            "max_tokens: 4096", "tokens_used: 1.2k", "PASS_THRESHOLD=0.95", "PASS_RATE=95%",
+            "PASSWORD_MIN_LENGTH=12", "keyspace: users-v2", "tokenize_fn: str.split", "TOKENS_PER_MINUTE=90000",
+            "PASSPORT_NUMBER_FIELD=passport-no",
+            # Exceptions also inside camelCase and one-word names (third review).
+            "cacheBypass=read-only", "proxyBypass=localhost,127.0.0.1", "digitalCompass: north-east",
+            "CACHEBYPASS=auto", "sessionTokenHandler=cache-row3", "accessTokenExpiry=30-minutes",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(find_secret(text))
+
+    def test_generated_names_with_values_pass(self) -> None:
+        names = _identifiers(500)
+        rng = random.Random(7)
+        flagged = []
+        for name in names:
+            value = rng.choice(_WORDS) + "-" + rng.choice(_WORDS) + str(rng.randint(1, 9))
+            if find_secret(name + "=" + value) is not None:
+                flagged.append(name)
+        # Names holding a secret word (userToken, tokenRowPage) may count; no other name may.
+        self.assertEqual([n for n in flagged if not _has_secret_word(n)], [])
+
+    def test_camel_case_secret_words_anywhere(self) -> None:
+        rng = random.Random(20261216)
+        for name in ("secretKeyBase", "dbPasswordProd", "apiKeyV2", "apiKey2", "passwordPlain",
+                     "githubTokenRo", "clientSecretValue"):
+            with self.subTest(name=name):
+                self.assertEqual(find_secret(name + "=" + _seeded_pw(rng)), "secret assignment")
+
+
+def _has_secret_word(name: str) -> bool:
+    import re
+    return bool(re.search(r"(?i)token|secret|key|pass|pwd|auth|credential", name))
+
+
+class ShortPasswordsTest(unittest.TestCase):
+    def test_short_passwords_caught(self) -> None:
+        cases = [
+            ("DB_PASSWORD=" + "ab" + "12", "secret assignment"),
+            ("PGPASSWORD=" + "hun" + "ter", "secret assignment"),
+            ("DBPASS=" + "kit" + "t3n", "secret assignment"),
+            ("DB_PASSWORD: " + "hun" + "ter", "secret assignment"),
+            ("POSTGRES_PASSWORD: " + "kit" + "ten", "secret assignment"),
+            ("PASSWORD = " + "kit" + "ten", "secret assignment"),
+            ('{"password": ' + "123" + "456" + "}", "secret assignment"),
+            ("password: " + "1234" + "5678", "secret assignment"),
+            ("dbPassword=" + "kit" + "ten", "secret assignment"),
+            ('{"password": "' + "kit" + "ten" + '"}', "secret assignment"),
+            ("password: '" + "ab" + "cd" + "'", "secret assignment"),
+            ("SMTP_PASS=" + "Zx" + "9!", "secret assignment"),
+            ("ADMIN_PWD=" + "12" + "34", "secret assignment"),
+            ("the password is " + "ab" + "c1", "credential value"),
+            ("passphrase: " + "x9" + "!z", "secret assignment"),
+            ("passphrase -> " + "x9" + "!z", "credential value"),
+        ]
+        for text, label in cases:
+            with self.subTest(label=label, text_length=len(text)):
+                self.assertEqual(find_secret(text), label)
+
+    def test_password_words_that_are_not_passwords(self) -> None:
+        for text in (
+            "password: required", "password: rotated monthly", "PASSWORD: optional", "DB_PASSWORD=",
+            "DB_PASSWORD=true", "PASSWORD=none", "password: ask Jane", "DB_PASSWORD=$DB_PASSWORD",
+            "password is required", "the password is stored in the vault", "password: see 1Password",
+            "DB_PASSWORD=<set me>", "password: null", "PASSWORD=***", "password: hidden",
+            "DB_PASSWORD=${DB_PASSWORD}", "password: str", "password: string",
+            "password: bool", "password -> redacted", "PGPASSWORD=", "passwords: 3",
+            # Third review: test passes, render passes, code, title-case prose, the shell's PWD.
+            "TEST_PASS=done", "PASS=fail", "Tests pass: 12/12", "pass: 100%", "Note on first pass: v2.0 only",
+            "renderPass=main", "RENDERPASS=bloom", "multipass=auto", "FIRSTPASS=done",
+            "User(email=email, password=hashed)", "create_user(password=plain)",
+            "Password: Never commit it", "Reset password: Admin panel only", "PWD=/app", "OLDPWD=~/src",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(find_secret(text))
+
+
+class FailClosedTest(unittest.TestCase):
+    """If the check cannot finish, nothing is saved: a label, never None."""
+
+    def test_internal_error_fails_closed(self) -> None:
+        from unittest import mock
+
+        from project_memory import secretgate
+        with mock.patch.object(secretgate, "_high_entropy", side_effect=RuntimeError("boom")):
+            self.assertEqual(find_secret("x " + "a" * 30), "secret check failed")
+        with TempProject(git=False) as p:
+            p.write(".env", "DB_PASSWORD=" + _seeded_pw(random.Random(1)) + "\n")
+            with mock.patch.object(secretgate, "_parse_env_lines", side_effect=RuntimeError("boom")):
+                self.assertEqual(find_secret("nothing here", p.root), "secret check failed")
+            with mock.patch.object(secretgate, "_walk", side_effect=RuntimeError("boom")):
+                secretgate._ENV_WALK.clear()
+                self.assertEqual(find_secret("nothing here", p.root), "secret check failed")
+
+    def test_unreadable_env_fails_closed(self) -> None:
+        with TempProject(git=False) as p:
+            path = p.write(".env.local", "DB_PASSWORD=" + _seeded_pw(random.Random(2)) + "\n")
+            os.chmod(path, 0)
+            try:
+                if os.access(path, os.R_OK):
+                    self.skipTest("running as a user who can read anything")
+                self.assertEqual(find_secret("nothing here", p.root), "secret check failed")
+            finally:
+                os.chmod(path, 0o600)
+            self.assertIsNone(find_secret("nothing here", p.root))
+
+    def test_oversized_env_fails_closed(self) -> None:
+        with TempProject(git=False) as p:
+            p.write(".env", "A=b\n" + "#" * (1024 * 1024 + 1))
+            self.assertEqual(find_secret("nothing here", p.root), "secret check failed")
+
+    def test_missing_env_is_fine(self) -> None:
+        pw = _seeded_pw(random.Random(3))
+        self.assertIsNone(find_secret("x " + pw, "/nonexistent/project/root"))
+        with TempProject(git=False) as p:
+            self.assertIsNone(find_secret("x " + pw, p.root))
+            os.makedirs(p.path(".env"))  # a folder named .env
+            self.assertIsNone(find_secret("x " + pw, p.root))
+            os.rmdir(p.path(".env"))
+            p.write(".env", "DB_PASSWORD=" + pw + "\n")
+            self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
+            os.remove(p.path(".env"))  # deleted after it was seen
+            self.assertIsNone(find_secret("x " + pw, p.root))
+
+
+class EnvThirdReviewTest(unittest.TestCase):
+    def test_unclosed_quote_and_spanned_lines(self) -> None:
+        rng = random.Random(20261217)
+        a, b = _seeded_pw(rng), _seeded_pw(rng)
+        with TempProject(git=False) as p:
+            p.write(".env", 'DB_PASSWORD="' + a + "\n")
+            p.write(".env.local", 'NOTE="first line\nAPI_TOKEN=' + b + '\nlast"\n')
+            self.assertEqual(find_secret("x " + a, p.root), "value from .env")
+            self.assertEqual(find_secret("x " + b, p.root), "value from .env")
+
+    def test_dotted_password_kept(self) -> None:
+        value = "hunt" + "er2.0"
+        with TempProject(git=False) as p:
+            p.write(".env", "DB_PASSWORD=" + value + "\nAPI_HOST=api.internal.example\n")
+            self.assertEqual(find_secret("use " + value + " here", p.root), "value from .env")
+            self.assertIsNone(find_secret("call api.internal.example", p.root))
+
+    def test_unreadable_folder_skipped_and_seen_again(self) -> None:
+        pw = _seeded_pw(random.Random(6))
+        with TempProject(git=False) as p:
+            p.write("apps/.env", "DB_PASSWORD=" + pw + "\n")
+            os.chmod(p.path("apps"), 0)
+            try:
+                if os.access(p.path("apps"), os.R_OK):
+                    self.skipTest("running as a user who can read anything")
+                self.assertIsNone(find_secret("x " + pw, p.root))  # skipped, as documented
+            finally:
+                os.chmod(p.path("apps"), 0o755)
+            self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
+
+    def test_other_folder_errors_fail_closed(self) -> None:
+        import errno
+        from unittest import mock
+
+        from project_memory import secretgate
+        with TempProject(git=False) as p:
+            p.write(".env", "A=b\n")
+            secretgate._ENV_WALK.clear()
+            with mock.patch.object(secretgate.os, "scandir", side_effect=OSError(errno.EIO, "io")):
+                self.assertEqual(find_secret("nothing", p.root), "secret check failed")
+
+    def test_overlong_line_fails_closed(self) -> None:
+        with TempProject(git=False) as p:
+            p.write(".env", "DB_PASSWORD=x #" + "-" * (70 * 1024) + "\n")
+            self.assertEqual(find_secret("nothing", p.root), "secret check failed")
+
+    def test_crowded_folder_still_checks_common_names(self) -> None:
+        from unittest import mock
+
+        from project_memory import secretgate
+        pw = _seeded_pw(random.Random(7))
+        with TempProject(git=False) as p:
+            for i in range(30):
+                p.write("f%02d.txt" % i, "x")
+            p.write(".env", "DB_PASSWORD=" + pw + "\n")
+            p.write(".env.local", "DB_PASSWORD=" + pw + "Z\n")
+            secretgate._ENV_WALK.clear()
+            with mock.patch.object(secretgate, "_ENV_MAX_ENTRIES", 5):
+                self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
+                self.assertEqual(find_secret("x " + pw + "Z", p.root), "value from .env")
+
+
+class EnvMemoryTest(unittest.TestCase):
+    """Only the secret values are kept; no file contents stay in memory."""
+
+    def test_only_secret_values_kept(self) -> None:
+        from project_memory import secretgate
+        pw = _seeded_pw(random.Random(4))
+        with TempProject(git=False) as p:
+            p.write(".env", "NODE_ENV=production\nAPP_TITLE=checkout-portal\nDB_PASSWORD=" + pw + "\n")
+            self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
+            kept = repr(secretgate._ENV_CACHE) + repr(secretgate._ENV_WALK) + repr(secretgate._ENV_VALUES)
+            for word in ("NODE_ENV", "production", "checkout-portal", "DB_PASSWORD"):
+                self.assertFalse(word in kept, "file contents kept in memory")  # assertNotIn would print them
+            self.assertFalse(any(isinstance(x, bytes) for x in _flatten(secretgate._ENV_CACHE)))
+
+    def test_removed_files_forgotten(self) -> None:
+        import re
+
+        from project_memory import secretgate
+        pw = _seeded_pw(random.Random(5))
+        with TempProject(git=False) as p:
+            p.write("apps/web/.env", "DB_PASSWORD=" + pw + "\n")
+            self.assertEqual(find_secret("x " + pw, p.root), "value from .env")
+            os.remove(p.path("apps/web/.env"))
+            self.assertIsNone(find_secret("x " + pw, p.root))
+            self.assertFalse(pw in repr(secretgate._ENV_VALUES), "a removed file's value is still kept")
+            self.assertFalse(any(pw in repr(k) for k in getattr(re, "_cache", {})), "value left in re's cache")
+
+    def test_short_env_passwords_found(self) -> None:
+        short = "Zx" + "9q"
+        with TempProject(git=False) as p:
+            p.write(".env", "DBPASS=" + short + "\nDB_PASSWORD=postgres\n")
+            self.assertEqual(find_secret("use " + short, p.root), "value from .env")
+            self.assertIsNone(find_secret("the db is postgres", p.root))
+
+
+def _flatten(obj: object) -> list:
+    out: list = []
+    stack = [obj]
+    while stack:
+        x = stack.pop()
+        out.append(x)
+        if isinstance(x, dict):
+            stack.extend(x.keys())
+            stack.extend(x.values())
+        elif isinstance(x, (list, tuple, set, frozenset)):
+            stack.extend(x)
+    return out
 
 
 if __name__ == "__main__":

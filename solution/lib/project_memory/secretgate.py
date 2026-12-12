@@ -8,12 +8,13 @@ secret patterns `./check` looks for.
 """
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
 import stat
-from collections import Counter
-from typing import Optional, Pattern
+from collections import Counter, deque
+from typing import Iterable, Iterator, Optional, Pattern
 
 TOKEN = "token"
 PRIVATE_KEY = "private key"
@@ -22,7 +23,8 @@ SECRET_ASSIGNMENT = "secret assignment"
 CREDENTIAL_VALUE = "credential value"
 HIGH_ENTROPY = "high-entropy string"
 ENV_VALUE = "value from .env"
-LABELS = (TOKEN, PRIVATE_KEY, URL_CREDENTIALS, SECRET_ASSIGNMENT, CREDENTIAL_VALUE, HIGH_ENTROPY, ENV_VALUE)
+CHECK_FAILED = "secret check failed"  # the check could not finish: save nothing
+LABELS = (TOKEN, PRIVATE_KEY, URL_CREDENTIALS, SECRET_ASSIGNMENT, CREDENTIAL_VALUE, HIGH_ENTROPY, ENV_VALUE, CHECK_FAILED)
 
 # A token starts where a word starts, so "task-..." or "disk-..." never match.
 _TOKEN_RE = re.compile(
@@ -47,13 +49,41 @@ _URL_CREDENTIALS_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\s
 # NAME ?= value (also += and :=). Not inside ${...}, where ":-" gives a default.
 _SPACE = r"[^\S\r\n]*"  # spaces and tabs, a no-break space included; never a line break
 _ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_{-])-{0,2}["']?([A-Za-z][A-Za-z0-9_-]*)["']?\]?""" + _SPACE + r"(?:[?+:]?=|:)" + _SPACE
+    r"""(?<![A-Za-z0-9_{-])-{0,2}["']?([A-Za-z][A-Za-z0-9_-]*)["']?\]?"""
+    + _SPACE + r"(?P<sep>[?+:]?=|:)(?P<gap>" + _SPACE + ")"
 )
 _SECRET_PARTS = frozenset(
     "KEY KEYS TOKEN TOKENS SECRET SECRETS PASSWORD PASSWORDS PASSWD PWD PASS PASSPHRASE "
     "CREDENTIAL CREDENTIALS AUTH DSN APIKEY".split()
 )
 _SECRET_NAMES = frozenset(("DATABASE_URL", "CONNECTION_STRING"))
+# Names written as one word: a word ending in one of these is a secret name
+# (PGPASSWORD, AUTHTOKEN, CLIENTSECRET); TOKENIZER or SECRETARY are not.
+_END_WORDS = ("PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "CREDENTIAL", "CREDENTIALS", "APIKEY")
+_KEY_PREFIXES = (
+    "API", "ACCESS", "SECRET", "PRIVATE", "SIGNING", "ENCRYPTION", "MASTER", "LICENSE",
+    "DEPLOY", "SSH", "AUTH", "CLIENT", "APP", "PASS",
+)  # SECRETKEY, SIGNINGKEY yes; MONKEY, TURKEY no
+_NOT_PASS = frozenset("BYPASS COMPASS SURPASS TRESPASS OVERPASS UNDERPASS ENCOMPASS".split())
+_NOT_PWD = frozenset(("OLDPWD",))
+_PASSWORD_END_WORDS = ("PASSWORD", "PASSWD", "PASSPHRASE")
+# camelCase words all count, unless the last one says what the name is about:
+# sessionTokenHandler, accessTokenExpiry are not secrets; secretKeyBase, apiKeyV2 are.
+_CAMEL_TAILS = frozenset(
+    "HANDLER EXPIRY EXPIRES EXPIRATION COUNT TYPE URL URI PATH FILE DIR ID IDS NAME LENGTH TTL SIZE "
+    "LIMIT FIELD HEADER PREFIX SUFFIX FORMAT MODE STORE PROVIDER SERVICE MANAGER FACTORY BUILDER "
+    "VALIDATOR PARSER COOKIE ENDPOINT".split()
+)
+_TITLE_WORD_RE = re.compile(r"[A-Z][a-z]+")
+# Short passwords: a value of 4 or more characters after a password name. One
+# character type is enough in NAME=value or in quotes, unless it is one of these.
+_MIN_SHORT = 4
+_NOT_PASSWORDS = frozenset(
+    "true false yes no on off null none nil empty blank unset required optional disabled enabled "
+    "hidden masked redacted secret password passwd passphrase string str text bool boolean int "
+    "integer number default todo tbd prompt ask vault same".split()
+)
+_QUOTES = "\"'`"
 _NAME_PARTS_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 _KEYWORD_RE = re.compile(
@@ -93,15 +123,27 @@ def find_secret(text: str, root: Optional[str] = None) -> Optional[str]:
     With `root`, `text` is also compared with the values in the project's
     `.env` files. Those values stay in this process's memory: they are never
     written, logged, returned or put in an error.
+
+    If the check cannot finish (an unreadable or oversized `.env` file, text
+    that is not a str, any unexpected error), the answer is `secret check
+    failed`, so the caller saves nothing. A missing `.env` file is fine.
     """
-    if not isinstance(text, str):
-        raise TypeError("find_secret expects str")  # before any .env value is touched
+    try:
+        if not isinstance(text, str):
+            return CHECK_FAILED
+        if root is not None:
+            matcher = _env_matcher(root)
+            if matcher is not None and matcher.search(text):
+                return ENV_VALUE
+        return _scan(text)
+    except Exception:  # never let an error, or a value in it, through; never say "no secret"
+        return CHECK_FAILED
+
+
+def _scan(text: str) -> Optional[str]:
+    """The rules that need nothing but the text."""
     if not text:
         return None
-    if root is not None:
-        matcher = _env_matcher(root)
-        if matcher is not None and matcher.search(text):
-            return ENV_VALUE
     for m in _TOKEN_RE.finditer(text):
         if not _is_placeholder(m.group()):
             return TOKEN
@@ -115,10 +157,26 @@ def find_secret(text: str, root: Optional[str] = None) -> Optional[str]:
         if not _is_placeholder(m.group(1)):
             return URL_CREDENTIALS
     for m in _ASSIGN_RE.finditer(text):
-        if _is_secret_name(m.group(1)) and _secret_like(_value_at(text, m.end())):
+        name = m.group(1)
+        if not _is_secret_name(name):
+            continue
+        value = _value_at(text, m.end())
+        if _secret_like(value):
+            return SECRET_ASSIGNMENT
+        kind = _password_kind(name)
+        if not kind:
+            continue
+        quoted = m.end() < len(text) and text[m.end()] in _QUOTES
+        one_type = kind == "strong" or (
+            kind == "bare" and (quoted or (name.isupper() and m.group("sep").endswith("=")) or _many_digits(value))
+        )
+        if _short_password(value, one_type_ok=one_type):
             return SECRET_ASSIGNMENT
     for m in _KEYWORD_RE.finditer(text):
-        if _secret_like(_value_at(text, m.end())):
+        value = _value_at(text, m.end())
+        if _secret_like(value):
+            return CREDENTIAL_VALUE
+        if m.group().lower().startswith("pass") and _short_password(value, one_type_ok=False):
             return CREDENTIAL_VALUE
     for m in _RUN_RE.finditer(text):
         if _high_entropy(m.group()):
@@ -126,16 +184,90 @@ def find_secret(text: str, root: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def _is_secret_name(name: str) -> bool:
-    parts: list[str] = []
+def _name_words(name: str) -> list[str]:
+    """Each `_`/`-` piece, and its camelCase words unless the last is a tail such as Handler."""
+    words: list[str] = []
     for piece in re.split(r"[_-]+", name):
         if piece:
-            parts.append(piece.upper())
-            parts.extend(p.upper() for p in _NAME_PARTS_RE.findall(piece))
-    if any(p in _SECRET_PARTS for p in parts):
+            words.append(piece.upper())
+            camel = [c.upper() for c in _NAME_PARTS_RE.findall(piece)]
+            if len(camel) > 1 and camel[-1] not in _CAMEL_TAILS:
+                words.extend(camel)
+    return words
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [c.upper() for c in _NAME_PARTS_RE.findall(name)]
+
+
+def _is_secret_name(name: str) -> bool:
+    words = _name_words(name)
+    if any(w in _SECRET_PARTS or _ends_in_secret_word(w) for w in words):
         return True
-    words = "_".join(p.upper() for p in _NAME_PARTS_RE.findall(name))
-    return words in _SECRET_NAMES
+    return "_".join(p.upper() for p in _NAME_PARTS_RE.findall(name)) in _SECRET_NAMES
+
+
+def _ends_in_secret_word(word: str) -> bool:
+    if word.endswith(_END_WORDS):
+        return True
+    if word.endswith("PWD"):
+        return not word.endswith(tuple(_NOT_PWD))
+    if word.endswith("PASS"):
+        return not word.endswith(tuple(_NOT_PASS))  # cacheBypass, digitalCompass
+    return word.endswith("KEY") and len(word) > 3 and word[:-3].endswith(_KEY_PREFIXES)
+
+
+def _last_word(name: str) -> str:
+    tokens = _name_tokens(name)
+    return tokens[-1] if tokens else ""
+
+
+def _password_kind(name: str) -> str:
+    """How a password name treats short values.
+
+    `strong`: a word before a password word (DB_PASSWORD, PGPASSWORD, dbPassword,
+    ADMIN_PWD): one character type is enough. `bare`: only `password`, `passwd`
+    or `passphrase`: one type only in quotes, after an all-caps name and `=`, or
+    as 6+ digits. `pass`: a word before PASS (SMTP_PASS, DBPASS): two types.
+    `""`: not a password name, so bare `pass` and `PWD` never are.
+    """
+    tokens = _name_tokens(name)
+    if not tokens:
+        return ""
+    last = tokens[-1]
+    bare = len(tokens) == 1 and last in ("PASSWORD", "PASSWD", "PASSPHRASE", "PASS", "PWD")
+    if last.endswith(_PASSWORD_END_WORDS):
+        return "bare" if bare else "strong"
+    if last.endswith("PWD") and not last.endswith(tuple(_NOT_PWD)):
+        return "" if bare else "strong"
+    if last.endswith("PASS") and not last.endswith(tuple(_NOT_PASS)):
+        return "" if bare else "pass"
+    return ""
+
+
+def _is_password_name(name: str) -> bool:
+    return _password_kind(name) != ""
+
+
+def _many_digits(value: str) -> bool:
+    return len(value) >= _MIN_VALUE and value.isdigit()
+
+
+def _ends_like_secret_name(name: str) -> bool:
+    """The name's last word is a secret word: DB_PASSWORD, apiKey; not PASSWORD_HASHER."""
+    last = _last_word(name)
+    if last in _SECRET_PARTS or _ends_in_secret_word(last):
+        return True
+    return "_".join(_name_tokens(name)) in _SECRET_NAMES
+
+
+def _short_password(value: str, one_type_ok: bool) -> bool:
+    if len(value) < _MIN_SHORT or any(c.isspace() for c in value) or _is_placeholder(value):
+        return False
+    if value.lower() in _NOT_PASSWORDS or value.startswith(("/", "~")):
+        return False
+    types = 1 if _TITLE_WORD_RE.fullmatch(value) else sum(1 for r in _CLASS_RES if r.search(value))
+    return types >= 2 or one_type_ok
 
 
 def _value_at(text: str, i: int) -> str:
@@ -216,8 +348,10 @@ _ENV_SKIP_SUFFIXES = (".example", ".sample", ".template")
 _ENV_MAX_DEPTH = 2  # the root, its folders and their folders: apps/web/.env
 _ENV_MAX_DIRS = 5000
 _ENV_MAX_ENTRIES = 20000  # per folder
-_ENV_MAX_BYTES = 1024 * 1024
-_ENV_MAX_QUOTED = 64 * 1024  # a quoted value with no closing quote within this is read as one line
+_ENV_MAX_BYTES = 1024 * 1024  # a bigger .env file fails the check
+_ENV_MAX_LINE = 64 * 1024  # a longer line fails the check
+_ENV_COMMON_NAMES = (".env", ".env.local", ".env.development", ".env.production", ".env.test", ".env.staging")
+_ENV_MAX_QUOTED_LINES = 200  # a quote not closed within this many lines is read as one line
 _ENV_MIN_MIXED = 8
 _ENV_MIN_SWITCHES = 5
 _ENV_MIN_SPACED = 12
@@ -229,49 +363,69 @@ _ENV_ESCAPES = {"n": "\n", "r": "\n", "t": "\t"}
 _HOST_RE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+# A path part that vanished, or is a link: the file is skipped, as if missing.
+_SKIP_ERRNOS = frozenset((errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EMLINK))
+# A folder that cannot be opened for lack of permission is skipped (a root-owned
+# docker volume must not block every save); any other folder error fails the check.
+_SKIP_FOLDER_ERRNOS = _SKIP_ERRNOS | {errno.EACCES, errno.EPERM}
 
 _Parts = tuple  # path parts below the root, never through a symbolic link
-# Process memory only, never written anywhere:
-# root -> (folder signature, .env files found); root -> (file contents, matcher).
-_ENV_WALK: dict[str, tuple[tuple[tuple[_Parts, int, int], ...], list[_Parts]]] = {}
-_ENV_CACHE: dict[str, tuple[tuple[tuple[_Parts, bytes], ...], Optional[Pattern[str]]]] = {}
+_Signature = tuple  # (inode, size, mtime_ns, ctime_ns) of an opened file
+# Process memory only, never written anywhere, and never file contents:
+_ENV_WALK: dict[str, tuple[tuple[tuple[_Parts, int, int, int], ...], list[_Parts]]] = {}  # root -> folders, files
+_ENV_VALUES: dict[tuple[str, _Parts], tuple[_Signature, frozenset[str]]] = {}  # file -> its secret values
+_ENV_CACHE: dict[str, tuple[frozenset[str], Optional[Pattern[str]]]] = {}  # root -> values, matcher
+
+
+class _CheckFailed(Exception):
+    """The .env comparison could not be done; the message never holds a value."""
 
 
 def _env_matcher(root: str) -> Optional[Pattern[str]]:
-    """A pattern matching any secret-looking .env value at word edges; None on any error."""
+    """A pattern matching any secret-looking .env value at word edges, or None if there is none.
+
+    Raises when an existing .env file cannot be checked; a missing one is fine.
+    """
+    values: set[str] = set()
+    files = _env_files(root)
+    current = set(files)
+    for stale in [k for k in _ENV_VALUES if k[0] == root and k[1] not in current]:
+        del _ENV_VALUES[stale]  # forget the values of files that are gone
+    for parts in files:
+        values.update(_env_file_values(root, parts))
+    key = frozenset(values)
+    cached = _ENV_CACHE.get(root)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    matcher = None
+    if key:
+        alternatives = "|".join(re.escape(v) for v in sorted(key, key=len, reverse=True))
+        matcher = re.compile(r"(?<![A-Za-z0-9])(?:" + alternatives + r")(?![A-Za-z0-9])")
+        re.purge()  # keep the pattern, which holds the values, out of re's own cache
+    _ENV_CACHE[root] = (key, matcher)
+    return matcher
+
+
+def _open_root(root: str) -> Optional[int]:
     try:
-        contents = []
-        for parts in _env_files(root):
-            data = _read_env_file(root, parts)
-            if data is not None:
-                contents.append((parts, data))
-        key = tuple(contents)
-        cached = _ENV_CACHE.get(root)
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        values: set[str] = set()
-        for _parts, data in contents:
-            values.update(_parse_env(data.decode("utf-8", "surrogateescape")))
-        matcher = None
-        if values:
-            alternatives = "|".join(re.escape(v) for v in sorted(values, key=len, reverse=True))
-            matcher = re.compile(r"(?<![A-Za-z0-9])(?:" + alternatives + r")(?![A-Za-z0-9])")
-        _ENV_CACHE[root] = (key, matcher)
-        return matcher
-    except Exception:  # never let a value reach an error message or a traceback
-        return None
+        return os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # the root itself may be a link
+    except OSError as e:
+        if e.errno in _SKIP_ERRNOS:
+            return None  # no project folder: nothing to compare with
+        raise _CheckFailed("project folder unreadable") from None
 
 
 def _env_files(root: str) -> list[_Parts]:
     """`.env` and `.env.*` files, walked once per process and again when a folder changes."""
     cached = _ENV_WALK.get(root)
     if cached is not None:
-        signature = _folder_signature(root, [d for d, _m, _i in cached[0]])
-        if signature == cached[0]:
+        if _folder_signature(root, [entry[0] for entry in cached[0]]) == cached[0]:
             return cached[1]
+    fd = _open_root(root)
+    if fd is None:
+        return []
     folders: list[_Parts] = []
     files: list[_Parts] = []
-    fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # the root itself may be a link
     try:
         _walk(fd, (), folders, files)
     finally:
@@ -285,21 +439,39 @@ def _walk(fd: int, prefix: _Parts, folders: list[_Parts], files: list[_Parts]) -
         return
     folders.append(prefix)
     entries = []
+    crowded = False
     try:
         with os.scandir(fd) as it:
             for n, entry in enumerate(it):
                 if n >= _ENV_MAX_ENTRIES:
+                    crowded = True
                     break
                 try:
                     if entry.is_symlink():
                         continue
                     entries.append((entry.name, entry.is_dir(follow_symlinks=False), entry.is_file(follow_symlinks=False)))
-                except OSError:
+                except OSError as e:
+                    if e.errno not in _SKIP_ERRNOS:
+                        raise _CheckFailed("folder unreadable") from None
+    except OSError as e:
+        if e.errno in _SKIP_FOLDER_ERRNOS:
+            return
+        raise _CheckFailed("folder unreadable") from None
+    if crowded:  # too many entries to list: still look for the usual names directly
+        seen = {name for name, _d, _f in entries}
+        for name in _ENV_COMMON_NAMES:
+            if name in seen:
+                continue
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError as e:
+                if e.errno in _SKIP_FOLDER_ERRNOS:
                     continue
-    except OSError:
-        return
+                raise _CheckFailed("folder unreadable") from None
+            if stat.S_ISREG(st.st_mode):
+                entries.append((name, False, True))
     entries.sort()
-    for name, is_dir, is_file in entries:
+    for name, _is_dir, is_file in entries:
         if is_file and _is_env_name(name):
             files.append(prefix + (name,))
     if len(prefix) >= _ENV_MAX_DEPTH:
@@ -309,22 +481,25 @@ def _walk(fd: int, prefix: _Parts, folders: list[_Parts], files: list[_Parts]) -
             continue
         try:
             child = os.open(name, _DIR_FLAGS, dir_fd=fd)  # refuses a folder swapped for a link
-        except OSError:
-            continue
+        except OSError as e:
+            if e.errno in _SKIP_FOLDER_ERRNOS:
+                folders.append(prefix + (name,))  # watched, so a later chmod is seen
+                continue
+            raise _CheckFailed("folder unreadable") from None
         try:
             _walk(child, prefix + (name,), folders, files)
         finally:
             os.close(child)
 
 
-def _folder_signature(root: str, folders: list[_Parts]) -> tuple[tuple[_Parts, int, int], ...]:
+def _folder_signature(root: str, folders: list[_Parts]) -> tuple[tuple[_Parts, int, int, int], ...]:
     out = []
     for parts in folders:
         try:
             st = os.lstat(os.path.join(root, *parts))
-            out.append((parts, st.st_ino, st.st_mtime_ns))
+            out.append((parts, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))  # ctime: chmod too
         except OSError:
-            out.append((parts, -1, -1))
+            out.append((parts, -1, -1, -1))
     return tuple(out)
 
 
@@ -334,88 +509,191 @@ def _is_env_name(name: str) -> bool:
     return name.startswith(".env.") and not name.endswith(_ENV_SKIP_SUFFIXES)
 
 
-def _read_env_file(root: str, parts: _Parts) -> Optional[bytes]:
-    """The file's bytes, opened folder by folder without following any link."""
+def _env_file_values(root: str, parts: _Parts) -> frozenset[str]:
+    """One file's secret values: read line by line, kept per file until it changes."""
+    fd = _open_env_file(root, parts)
+    if fd is None:
+        _ENV_VALUES.pop((root, parts), None)
+        return frozenset()
     try:
-        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return frozenset()  # a FIFO or device is not an env file
+        if st.st_size > _ENV_MAX_BYTES:
+            raise _CheckFailed(".env file too big")
+        signature = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        cached = _ENV_VALUES.get((root, parts))
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            values = frozenset(_parse_env_lines(_read_lines(f)))
+        _ENV_VALUES[(root, parts)] = (signature, values)
+        return values
     except OSError:
+        raise _CheckFailed(".env file unreadable") from None
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _open_env_file(root: str, parts: _Parts) -> Optional[int]:
+    """The file opened folder by folder without following any link; None if it is gone."""
+    fd = _open_root(root)
+    if fd is None:
         return None
     try:
         for name in parts[:-1]:
             child = os.open(name, _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
-        file_fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=fd)
-    except OSError:
-        return None
+        return os.open(parts[-1], _FILE_FLAGS, dir_fd=fd)
+    except OSError as e:
+        if e.errno in _SKIP_ERRNOS:
+            return None
+        raise _CheckFailed(".env file unreadable") from None
     finally:
         os.close(fd)
-    try:
-        st = os.fstat(file_fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _ENV_MAX_BYTES:
-            return None
-        with os.fdopen(file_fd, "rb") as f:
-            file_fd = -1
-            data = f.read(_ENV_MAX_BYTES + 1)
-        return data if len(data) <= _ENV_MAX_BYTES else None
-    except OSError:
-        return None
-    finally:
-        if file_fd != -1:
-            os.close(file_fd)
 
 
-def _parse_env(text: str) -> set[str]:
+def _read_lines(f) -> Iterator[str]:  # type: ignore[no-untyped-def]
+    """Decoded lines without their line ending; at most one line held at a time."""
+    total = 0
+    first = True
+    while True:
+        raw = f.readline(_ENV_MAX_LINE + 1)
+        if not raw:
+            return
+        total += len(raw)
+        if total > _ENV_MAX_BYTES:
+            raise _CheckFailed(".env file too big")  # it grew while being read
+        if len(raw) > _ENV_MAX_LINE and not raw.endswith(b"\n"):
+            raise _CheckFailed(".env line too long")
+        line = raw.decode("utf-8", "surrogateescape").rstrip("\r\n")
+        if first:
+            line, first = line.lstrip("﻿"), False
+        yield line
+
+
+class _Lines:
+    """Lines with a bounded look-ahead, for quoted values that span lines."""
+
+    def __init__(self, lines: Iterable[str]) -> None:
+        self._it = iter(lines)
+        self._ahead: deque[str] = deque()
+        self.next_index = 0  # index of the line the next take() returns
+
+    def take(self) -> Optional[str]:
+        if self._ahead:
+            line: Optional[str] = self._ahead.popleft()
+        else:
+            line = next(self._it, None)
+        if line is not None:
+            self.next_index += 1
+        return line
+
+    def peek(self, k: int) -> Optional[str]:
+        """The k-th line ahead (0 = the next one), reading more if needed."""
+        while len(self._ahead) <= k:
+            line = next(self._it, None)
+            if line is None:
+                return None
+            self._ahead.append(line)
+        return self._ahead[k]
+
+
+def _parse_env_lines(lines: Iterable[str]) -> set[str]:
     """Secret-looking values of `NAME=value` lines: quoted, escaped, `export`ed, commented."""
     values: set[str] = set()
-    text = text.lstrip("﻿")
-    n = len(text)
-    pos = 0
-    while pos < n:
-        eol = text.find("\n", pos)
-        eol = n if eol == -1 else eol
-        line_start, next_pos = pos, eol + 1
-        pos = next_pos
-        line = text[line_start:eol]
-        stripped = line.lstrip()
+    src = _Lines(lines)
+    no_close = {"'": -1, '"': -1, "`": -1}  # a line index up to which no closing quote exists
+    while True:
+        line = src.take()
+        if line is None:
+            break
+        index = src.next_index - 1
+        stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        offset = line_start + len(line) - len(stripped)
         m = _ENV_EXPORT_RE.match(stripped)
         if m:
-            stripped, offset = stripped[m.end():], offset + m.end()
+            stripped = stripped[m.end():]
         name, sep, raw = stripped.partition("=")
         name = name.strip()
         if not sep or not _ENV_NAME_RE.fullmatch(name):
             continue
-        start = text.index("=", offset) + 1
-        while start < eol and text[start] in " \t":
-            start += 1
-        quote = text[start] if start < eol else ""
+        raw = raw.lstrip(" \t")
+        quote = raw[:1]
         pieces: list[str]
         if quote in ("'", '"', "`"):
-            end = _closing_quote(text, start + 1, quote)
-            if end != -1:
-                body = text[start + 1:end]
+            found = _quoted_body(raw[1:], quote, src, index, no_close)
+            if found is None:
+                pieces = [raw, raw[1:]]  # never closed: with and without the quote
+            else:
+                body, spanned = found
                 if quote == '"':
                     body = _ENV_ESCAPE_RE.sub(lambda e: _ENV_ESCAPES.get(e.group(1), e.group(1)), body)
                 pieces = body.split("\n")
-                after = text.find("\n", end)
-                pos = n if after == -1 else after + 1
-            else:
-                pieces = [text[start:eol]]
+                for other in spanned:  # a line inside the quotes may still be NAME=value
+                    other_name, other_value = _simple_assignment(other)
+                    if other_name:
+                        values.update(_secret_parts(other_name, other_value))
         else:
-            pieces = [text[start:eol].split(" #", 1)[0].split("\t#", 1)[0]]
+            pieces = [raw.split(" #", 1)[0].split("\t#", 1)[0]]
         for piece in pieces:
             values.update(_secret_parts(name, piece.strip()))
     return values
 
 
-def _closing_quote(text: str, start: int, quote: str) -> int:
-    limit = min(len(text), start + _ENV_MAX_QUOTED)
+def _quoted_body(
+    rest: str, quote: str, src: _Lines, index: int, no_close: dict[str, int]
+) -> Optional[tuple[str, list[str]]]:
+    """The text up to the closing quote and the lines it spans; None if it never closes.
+
+    Each line is searched for a given quote at most once, so stray quotes stay linear.
+    """
+    end = _closing_quote(rest, quote)
+    if end != -1:
+        return rest[:end], []
+    limit = index + _ENV_MAX_QUOTED_LINES
+    if no_close[quote] >= limit:
+        return None
+    k = max(0, no_close[quote] - index)  # lines up to no_close are known to hold no closing quote
+    while index + 1 + k <= limit:
+        line = src.peek(k)
+        if line is None:
+            no_close[quote] = 1 << 60  # end of file: no later quote of this kind closes
+            return None
+        end = _closing_quote(line, quote)
+        if end != -1:
+            spanned = [src.take() or "" for _ in range(k)]
+            src.take()
+            return "\n".join([rest] + spanned + [line[:end]]), spanned
+        k += 1
+    no_close[quote] = index + k
+    return None
+
+
+def _simple_assignment(line: str) -> tuple[str, str]:
+    """`NAME=value` on one line, quotes around the value removed; ("", "") if not one."""
+    stripped = line.strip()
+    m = _ENV_EXPORT_RE.match(stripped)
+    if m:
+        stripped = stripped[m.end():]
+    name, sep, raw = stripped.partition("=")
+    name = name.strip()
+    if not sep or not _ENV_NAME_RE.fullmatch(name):
+        return "", ""
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] in "'\"`" and raw[-1] == raw[0]:
+        raw = raw[1:-1]
+    return name, raw.lstrip("'\"`")
+
+
+def _closing_quote(text: str, quote: str) -> int:
     if quote != '"':
-        return text.find(quote, start, limit)
-    for m in _ENV_DQUOTE_RE.finditer(text, start, limit):
+        return text.find(quote)
+    for m in _ENV_DQUOTE_RE.finditer(text):
         if m.group() == '"':
             return m.start()
     return -1
@@ -428,44 +706,37 @@ def _secret_parts(name: str, piece: str) -> set[str]:
         return out
     words = piece.split()
     if len(words) > 1:
-        if find_secret(piece) is not None or (
-            len(piece) >= _ENV_MIN_SPACED and _name_ends_secret(name) and not _is_placeholder(piece)
+        if _scan(piece) is not None or (
+            len(piece) >= _ENV_MIN_SPACED and _ends_like_secret_name(name) and not _is_placeholder(piece)
         ):
             out.add(piece)
     for word in words:
         if _counts_as_secret(name, word):
             out.add(word)
         for m in _URL_CREDENTIALS_RE.finditer(word):
-            if _secret_like(m.group(1)):
+            if _secret_like(m.group(1)) or _short_password(m.group(1), one_type_ok=False):
                 out.add(m.group(1))
     return out
-
-
-def _name_ends_secret(name: str) -> bool:
-    """`DB_PASSWORD` or `apiKey` yes; `PASSWORD_HASHER` or `AUTH_URL` no."""
-    pieces = [p for p in re.split(r"[_-]+", name) if p]
-    if not pieces:
-        return False
-    last = pieces[-1]
-    camel = _NAME_PARTS_RE.findall(last)
-    if last.upper() in _SECRET_PARTS or (camel and camel[-1].upper() in _SECRET_PARTS):
-        return True
-    return "_".join(p.upper() for p in _NAME_PARTS_RE.findall(name)) in _SECRET_NAMES
 
 
 def _counts_as_secret(name: str, value: str) -> bool:
     """Only values worth refusing, so `production`, `3000` or `us-east-1` never block.
 
-    A value counts when the gate flags it on its own, when it is secret-like
-    under a name ending in a secret word and is not a URL, path or host name,
-    or when it mixes uppercase, lowercase and digits the way random text does.
+    A value counts when the gate flags it on its own; when it follows a name
+    ending in a secret word and is secret-like (4 characters are enough after a
+    password name) and not a URL, path or host name; or when it mixes
+    uppercase, lowercase and digits the way random text does.
     """
     if _is_placeholder(value):
         return False
-    if find_secret(value) is not None:
+    if _scan(value) is not None:
         return True
-    if _name_ends_secret(name) and _secret_like(value) and not _is_location(value):
-        return True
+    password = _is_password_name(name)
+    if _ends_like_secret_name(name) and not _is_location(value, hosts=not password):
+        if _secret_like(value):
+            return True
+        if password and _short_password(value, one_type_ok=False):
+            return True
     if len(value) < _ENV_MIN_MIXED or "/" in value or value.startswith("-"):
         return False
     if not all(r.search(value) for r in _CLASS_RES[:3]):
@@ -475,5 +746,8 @@ def _counts_as_secret(name: str, value: str) -> bool:
     return switches >= _ENV_MIN_SWITCHES
 
 
-def _is_location(value: str) -> bool:
-    return "://" in value or value.startswith(("/", "./", "../", "~/")) or bool(_HOST_RE.fullmatch(value))
+def _is_location(value: str, hosts: bool = True) -> bool:
+    """A URL or path, or (with `hosts`) a dotted lowercase host name; a password like `hunter2.0` is not."""
+    if "://" in value or value.startswith(("/", "./", "../", "~/")):
+        return True
+    return hosts and bool(_HOST_RE.fullmatch(value))
