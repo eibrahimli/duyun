@@ -1,6 +1,6 @@
 # Pull requests and reviews
 
-Task branches, never merging and the work log are in `CLAUDE.md`. This adds the rest. Source: plan *Global Constraints* and *Review Focus*; README submission rules.
+Task branches, never merging and the work log are in `CLAUDE.md`. This adds the rest. Source: plan *Global Constraints* and *Review Focus*; README submission rules; the person's request for an independent review before each implementation PR (2026-12-12).
 
 ## Required
 
@@ -9,6 +9,13 @@ Task branches, never merging and the work log are in `CLAUDE.md`. This adds the 
 - Commit at the end of each task with the message its last step gives (`feat:`, `docs:`, `test:`). Stage only the task's files, plus `.worklog/`. Attribution is left to Claude Code's default.
 - Never amend, rebase, squash or force-push: git history stays as it is. Review fixes are new commits.
 - A change to an approved decision (design §8, the plan) is raised with the person first, never made inside a code PR, unless the task itself says to change it.
+- Before opening the PR of an implementation task, an independent subagent reviews the task's diff against its base:
+  - It starts fresh, with no part of the implementing conversation: give it the task number, the base branch and where the plan, design and rules live, not your own summary of the change.
+  - It checks correctness, edge cases, test coverage (every test the task lists, and cases it misses) and alignment with the task's **Interfaces**, the design § it cites and these rules, using the review order below.
+  - It only reads and reports. It changes no file, commits nothing and runs nothing that writes.
+  - Any model or agent type that can read the repository will do; choose per task, or use the one the person names.
+- Evaluate each finding against the code before acting: confirm it with a test or a reading of the code, or reject it with the reason. Fix confirmed findings as new commits, then run both test commands again. A finding that would change an approved decision goes to the person instead.
+- The PR's Test plan states that the review ran, which findings were fixed, and which were rejected and why.
 
 ## Recommended
 
