@@ -18,7 +18,7 @@
 - Before every commit both pass: `python3 -m unittest discover -s tests -t . -q` and `/usr/bin/python3 -m unittest discover -s tests -t . -q` (3.9.6).
 - No network, no model calls. The only subprocess is `git -C <root> --no-optional-locks …`, read-only, with env `PATH`, `HOME`, `LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`.
 - Environment variables read: `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT`, `PROJECT_MEMORY_SESSION`; `PATH` and `HOME` are passed to git. Nothing else is read. `CLAUDE_PLUGIN_ROOT` appears only in the `hooks.json` commands (Task 14), to locate the hook launcher; Python never reads it.
-- Never open `transcript_path`, `.env*`, key or credential files, `CLAUDE.local.md` or user-level files.
+- Never open `transcript_path`, `.env*`, key or credential files, `CLAUDE.local.md` or user-level files. The one exception is the secret gate: it reads the project's own `.env` and `.env.*` files (not `.env.example`, `.env.sample` or `.env.template`, never through a symbolic link) to compare what is saved with their values. Those values stay in the process's memory and are never written, logged, returned or shown to Claude. (Changed by the person on 2026-12-12, Task 3.)
 - Project root: hooks use `CLAUDE_PROJECT_DIR`, else the payload's `cwd`. The CLI uses `PROJECT_MEMORY_ROOT`, else `CLAUDE_PROJECT_DIR`, else the git top level of its working folder, else that folder.
 - Layout: `.claude/project-memory/{permanent.md,temporary.md,history.md}` and `.state/` holding `.gitignore` (`*`), `.lock` (store lock), `project.json`, `<session>.json` and `<session>.lock`. Lock order: session lock, then store lock.
 - Hooks never output `permissionDecision: "allow"`. Any internal error: exit 0, no output.
@@ -134,9 +134,10 @@ File format, rendered exactly (`←` notes are not part of the file):
 
 **Files:**
 - Create: `solution/lib/project_memory/secretgate.py`, `tests/test_secretgate.py`
+- Modify: `tests/helpers.py` (`fake_secret("random")`)
 
 **Interfaces:**
-- Produces: `secretgate.find_secret(text: str) -> Optional[str]` — `None`, or one label: `token`, `private key`, `credentials in URL`, `secret assignment`, `credential value`, `high-entropy string`. The label never contains the value.
+- Produces: `secretgate.find_secret(text: str, root: Optional[str] = None) -> Optional[str]` — `None`, or one label: `token`, `private key`, `credentials in URL`, `secret assignment`, `credential value`, `high-entropy string`, `value from .env`. The label never contains the value. Callers that know the project root pass it as `root`; `secretgate.LABELS` lists the labels.
 
 Rules:
 - **Token formats** (`token`): every token pattern `./check` uses, bearer tokens included, plus Google `AIza` keys, Stripe secret and restricted keys, and JWTs (three base64url parts, the first starting `eyJ`).
@@ -146,16 +147,31 @@ Rules:
 - **Keyword** `password`, `passwd`, `passphrase`, `secret`, `token`, `api key`, `access key`, `private key` or `credentials`, then `is`, `=`, `:` or `->`, then a secret-like value (`credential value`).
 - **Secret-like value:** ≥ 6 characters, no spaces, not a placeholder, and at least two of lowercase, uppercase, digit, symbol.
 - **High entropy** (`high-entropy string`): a run of letters and digits (any other character ends it) of ≥ 24 characters, with a digit share ≥ 15 % and Shannon entropy ≥ 3.7 bits per character; hex-only runs count only when ≥ 32 characters long and not exactly 40.
+- **Values from `.env`** (`value from .env`, only with `root`; checked first): the text holds, at word edges (not glued to a letter or digit), a value from the project's `.env` or `.env.*` files at the root or up to two folders down (`apps/web/.env`). Skipped: `.env.example`, `.env.sample`, `.env.template`; symbolic links (every folder and file is opened with `O_NOFOLLOW` relative to its parent; only the root itself may be a link); hidden folders and `node_modules vendor venv dist build target __pycache__`; FIFOs and other non-regular files; files over 1 MiB; anything that cannot be read. The walk stops after 5 000 folders and 20 000 entries per folder. Parsing: `export`, comments, a BOM, CRLF, `'…'`, `` `…` `` and `"…"` values (backslash escapes, `\n` splitting into lines, values spanning lines); a quote with no closing quote within 64 KiB is read as one line. A value, each of its words, and the password of a URL in it count only when: the gate flags it on its own; or it is secret-like under a name ending in a secret word (`DB_PASSWORD`, `apiKey`; not `PASSWORD_HASHER`, `AUTH_URL`) and is not a URL, path or host name; or it has ≥ 8 characters, uppercase, lowercase and digits, no `/`, does not start with `-`, and its letters and digits change type ≥ 5 times; a value with spaces counts whole when the gate flags it or it has ≥ 12 characters under such a name. So `production`, `3000`, `us-east-1`, `postgres`, `en_US.UTF-8`, `MyApp2024` or `http://localhost:8080` never block. Values are kept in this process's memory only: the file list is walked once per process and again when a walked folder's mtime or inode changes; contents are read on every call and parsed again when they change. They are never written, logged, returned or put in an error; non-`str` text raises `TypeError` before any value is touched. A refusal does tell the caller that the text holds some `.env` value; only whole values match, so random keys cannot be guessed piece by piece.
 - **Placeholders** never count: `<…>`, `${…}`, `$NAME`, `…`, runs of `x` or `*`, `changeme`, `example`, values starting `your-` or `your_`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_positives`: every `fake_secret(kind)`, plus `"DB_PASSWORD=" + "Sup3r" + "S3cret!"` and `"the staging password is " + "hunter" + "2"`, return a label; `fake_secret("random")` returns `high-entropy string`.
   - `test_negatives` return `None`: `Use pnpm, not npm.`, ``tests need `STRIPE_KEY` from the team vault``, `API_KEY=<your key>`, `API_KEY=${API_KEY}`, `AUTHOR=jane`, `3f2a91c`, a 40-character hex sha, a UUID, `feature-JIRA-1234-add-login-flow-v2`, `src/components/ButtonGroup2.tsx`, `the token is stored in the vault`, `useMemoizedCallbackHandler2`, `2026-12-08T20:20+01:00`, `t-9m4d`.
   - `test_label_never_contains_value`: for every positive, the planted value is not in the label.
-- [ ] **Step 2:** Run `python3 -m unittest tests.test_secretgate -v`. Expected: FAIL (module missing).
-- [ ] **Step 3:** Implement `find_secret`.
-- [ ] **Step 4:** Run both test commands, then `./check`. Expected: tests PASS; `./check` reports PASS for `no secrets` (other lines may fail until Task 16).
-- [ ] **Step 5:** Commit: `feat: add secret gate for everything the plugin saves`.
+  - Added in PR 5: `test_random_keys_mostly_caught` and `test_programming_names_pass` (seeded catch rate and camelCase names), review-driven positives and negatives, and `EnvValuesTest` / `EnvValuesSecondReviewTest`: `.env` values found in every file shape, ordinary values never block, example files, skipped folders, symlinks, FIFOs, missing and unreadable files, the size cap, cache refresh, nothing written, printed or logged, and no value in any label or error.
+- [x] **Step 2:** Run `python3 -m unittest tests.test_secretgate -v`. Expected: FAIL (module missing).
+  Result (2026-12-12): failed with `ModuleNotFoundError: No module named 'project_memory.secretgate'`.
+- [x] **Step 3:** Implement `find_secret`.
+- [x] **Step 4:** Run both test commands, then `./check`. Expected: tests PASS; `./check` reports PASS for `no secrets` (other lines may fail until Task 16).
+  Result (2026-12-12): both pass; `./check` reports PASS for `no secrets`. Agreed with the person before the PR:
+  - high entropy: the rule above missed 36–45 % of plain random 24–40 character keys (too few digits), and the planned `fake_secret("random")` test failed about one run in three. A run now counts when its entropy is ≥ 3.7 and either its digit share is ≥ 15 % **with digits in at least two groups** (a single trailing year or version, as in `cartThemeGroup2001`, stays a name), or its character type (lowercase, uppercase, digit) changes at ≥ 50 % of adjacent pairs. Measured on seeded samples: misses drop to about 9 % (24 characters), 6 % (32) and 4.5 % (40); none of 5 000 generated camelCase and PascalCase names is flagged. Known false positives: a few names made of many 2–4 letter words, such as `PyMockCharPseudoDevFileIO`.
+  - `fake_secret("random")` now alternates lowercase, uppercase and digits, so the positive test is the same on every run; `test_random_keys_mostly_caught` measures plain random keys with a fixed seed.
+  Added in PR 5 beyond the rules above, for the person to confirm in review:
+  - fewer false positives without weakening the gate: token prefixes must start a word (`task-…`, `disk-…` never match); a bearer token needs a digit or an uppercase letter; values that look up a variable (`process.env.X`, `os.environ[...]`, `secrets.X`) and `{{ … }}` count as placeholders; a closing bracket is kept when it closes something in the value, so `${API_KEY}` stays a placeholder.
+  - more leaks caught: names are also split on camelCase (`clientSecret`, `apiKey`), plurals such as `TOKENS` count, and PGP key blocks count.
+  After the first independent review (fixed in PR 5; the plan rules above stay as written where the person did not decide):
+  - leaks fixed: `--db-pass=…` and other flags; `x['password'] = …` and `os.environ["API_KEY"] = …`; `NAME ?= …`, `+=` and `:=`; a no-break space after `=`; URLs with an empty user (`redis://:…@host`); `password is: …` and `password => …`; `BEARER` in capitals; `$NAME` is a placeholder only in its uppercase variable form, so a password starting with `$` counts; `changeme` and `example` are placeholders only as whole words (`…7EXAMPLE` yes, `MyExample…` no); runs of `x` or `*` only when they are at least a third of the value.
+  - false positives fixed: `${VAR:-default}` and `${VAR:?message}` are placeholders; a value on the next line is no longer read, so `password:` followed by a YAML key passes.
+  - left as the plan says, the person not having decided: names written as one word (`PGPASSWORD`, `DBPASS`) are not split; lowercase words joined by `-` or `_` (`project-specific`, `tenant_id`) and names, paths and code (`GITHUB_TOKEN`, `~/.aws/credentials`, `getpass.getpass()`) after a secret name or keyword are still refused.
+  Decided by the person on 2026-12-12: the gate also compares text with the values of the project's `.env` files, in memory only (rule **Values from `.env`** above; Global Constraints and design §6 updated).
+  After the second independent review (fixed in PR 5, all within the `.env` rule): matching at word edges; secret names must end in a secret word and locations are skipped; the mixed-type test needs ≥ 5 type changes; folders and files opened without following links at any level; caps raised to 5 000 folders and written down; BOM, stray quotes, escaped quotes, backtick quotes, `export<TAB>`, words of spaced values and URL passwords handled; the cache compares file contents, so a same-size edit or a newly readable file is seen; non-`str` text raises before any value is read.
+- [x] **Step 5:** Commit: `feat: add secret gate for everything the plugin saves`.
 
 ### Task 4: Paths and shell command matching
 
@@ -199,7 +215,7 @@ Rules:
   - `validate.Invalid(ValueError)`.
   - `validate.Scope` dataclass `kind: str, values: list[str]`; `parse_scope(text: str) -> Scope` — `project` | `paths <glob>, …` | `task <keyword>, …` | `moment <action>`; backticks stripped.
   - `validate.Condition` dataclass `kind: str, args: list[str], evidence: Optional[Condition] = None`; `parse_until(text: str) -> Condition` — `date YYYY-MM-DD` | `merged <branch> [into <base>]` | `exists <path>` | `missing <path>` | `session [<id>]` | `confirm "<event>" [· evidence: <condition>]`; backticks stripped.
-  - `validate.validate_entry(entry: Entry) -> None` — raises `Invalid` whose message names the field.
+  - `validate.validate_entry(entry: Entry, root: Optional[str] = None) -> None` — raises `Invalid` whose message names the field; `root` is passed to `find_secret`.
   - `dedupe.normalize(text: str) -> str`; `dedupe.compare(text: str, candidates: list[tuple[str, str]]) -> tuple[list[str], list[str]]` → (duplicate refs, overlapping refs).
 
 Checks in `validate_entry`: id format and prefix; kind, lifetime and mode values (`event` has no lifetime, `applies`, `until` or `guard`; a `lesson` is permanent); title 3–200 characters; `why` 1–300 (when empty, the message says to use `not stated` if no reason was given); `by` ≤ 80; `temporary` exactly when `until` is set, and `until` parses; `requires` only with a `moment` scope; `guard` parses, is not a catch-all and never matches `project-memory`; path globs relative and without `..`; `find_secret` on every text field → `Invalid("<field> contains a secret (<label>)")`.
@@ -425,7 +441,7 @@ Hook output: `pause` and `block` → `{"hookSpecificOutput": {"hookEventName": "
 - Consumes: `enforce` and `Outcome` (Task 12); `fingerprint`, `related` (Task 9); `check_refs` (Task 7); `dedupe.compare` (Task 5).
 
 `pre_tool` additions:
-1. `Edit` or `Write` on an instruction file: build the file as it will be after the edit. An added line with a secret → `block`, reason `would write a secret (<label>) into <file>`. An added line that duplicates another instruction line or an active entry → `block`, reason `duplicates <ref>`. Otherwise the lines the edit removes go to `pending_removed[tool_use_id]`.
+1. `Edit` or `Write` on an instruction file: build the file as it will be after the edit. An added line with a secret (`find_secret(line, root)`) → `block`, reason `would write a secret (<label>) into <file>`. An added line that duplicates another instruction line or an active entry → `block`, reason `duplicates <ref>`. Otherwise the lines the edit removes go to `pending_removed[tool_use_id]`.
 6. Store rules not yet shown for this agent → `pause`, reason `Project memory, before this action:` plus ≤ 3 `format_rule` lines (a rule marked `confirm` adds ` — may have ended (<evidence>); ask the person`); mark them shown. Store rules here are `moment` rules and lessons whose action matches, `paths` rules for a `Write` that creates a file, and guards from the store. Derived guards never pause.
 
 `post_tool` additions:

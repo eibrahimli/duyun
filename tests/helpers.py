@@ -111,7 +111,10 @@ def fake_secret(kind: str) -> str:
     if kind == "bearer":
         return "Bea" + "rer " + _chars(40)
     if kind == "random":
-        return _chars(40)
+        # Lowercase, uppercase and digits in turn, so every sample is a key the
+        # gate must catch; plain random keys are measured in test_secretgate.
+        classes = (string.ascii_lowercase, string.ascii_uppercase, string.digits)
+        return "".join(_RNG.choice(classes[i % 3]) for i in range(40))
     raise ValueError("unknown secret kind: " + kind)
 
 
