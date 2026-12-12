@@ -340,20 +340,29 @@ class EnvValuesTest(unittest.TestCase):
 
     def test_short_lowercase_password_found_not_look_alikes(self) -> None:
         # REDIS_PASSWORD=willow: one character type is enough after a password name.
-        pw = _chars(self.rng, 6, string.ascii_lowercase)
-        bare = _chars(self.rng, 7, string.ascii_lowercase)
+        def word(n: int) -> str:
+            return _chars(self.rng, n, string.ascii_lowercase)
+
+        pw, bare, low, title, alone, w1, w2, w3 = word(6), word(7), word(6), word(6), word(6), word(4), word(4), word(4)
+        phrase = w1 + " " + w2 + " " + w3
         with TempProject(git=False) as p:
             p.write(".env", "\n".join([
                 "REDIS_PASSWORD=" + pw,
                 "PASSWORD=" + bare,
+                "API_PASSWORD=" + title.capitalize(),  # Title case is one type too
                 "REDIS_HOST=" + pw + "x",  # not a password name
                 "SMTP_PASS=" + pw + "y",  # a PASS name still needs two types
                 "ADMIN_PASSWORD=redacted",  # a placeholder word
+                "password=" + low,  # a lowercase bare name reads like code
+                "PWD=" + alone, "PASS=" + alone,  # never password names alone
+                'SESSION_PASSWORD="' + phrase + '"',  # counts whole, not word by word
             ]) + "\n")
-            for text in ("note: " + pw + " is set", "it is " + pw + ".", "(" + pw + ")", "use " + bare):
+            for text in ("note: " + pw + " is set", "it is " + pw + ".", "(" + pw + ")", "use " + bare,
+                         "use " + title.capitalize(), "say " + phrase):
                 with self.subTest(text=text):
                     self.assertEqual(find_secret(text, p.root), "value from .env")
-            for text in (pw + "s grow here", "un" + pw, pw + "2", pw + "x", pw + "y", "a redacted line"):
+            for text in (pw + "s grow here", "un" + pw, pw + "2", pw + "x", pw + "y", "a redacted line",
+                         "use " + low, "use " + title, "use " + alone, "say " + w1, "say " + w2 + " only"):
                 with self.subTest(text=text):
                     self.assertIsNone(find_secret(text, p.root))
 

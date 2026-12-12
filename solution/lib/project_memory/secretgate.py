@@ -707,7 +707,7 @@ def _secret_parts(name: str, piece: str) -> set[str]:
         ):
             out.add(piece)
     for word in words:
-        if _counts_as_secret(name, word):
+        if _counts_as_secret(name, word, whole=len(words) == 1):
             out.add(word)
         for m in _URL_CREDENTIALS_RE.finditer(word):
             if _secret_like(m.group(1)) or _short_password(m.group(1), one_type_ok=False):
@@ -715,14 +715,16 @@ def _secret_parts(name: str, piece: str) -> set[str]:
     return out
 
 
-def _counts_as_secret(name: str, value: str) -> bool:
+def _counts_as_secret(name: str, value: str, whole: bool = True) -> bool:
     """Only values worth refusing, so `production`, `3000` or `us-east-1` never block.
 
     A value counts when the gate flags it on its own; when it follows a name
     ending in a secret word and is secret-like, or is a short password as
     `_scan` reads one in `NAME=value` (so `DB_PASSWORD=postgres` counts and
-    `DB_HOST=postgres` does not), and is not a URL, path or host name; or when it mixes
-    uppercase, lowercase and digits the way random text does.
+    `DB_HOST=postgres` does not), and is not a URL or path (nor a host name,
+    except after a password name); or when it mixes uppercase, lowercase and
+    digits the way random text does. `whole` is False for one word of a spaced
+    value: like `_scan`, it then needs two character types as a short password.
     """
     if _is_placeholder(value):
         return False
@@ -735,7 +737,7 @@ def _counts_as_secret(name: str, value: str) -> bool:
             return True
         # Every .env line is NAME=value, so one character type is enough as in
         # `_scan`: REDIS_PASSWORD=willow, PASSWORD=willow; SMTP_PASS needs two.
-        one_type = kind == "strong" or (kind == "bare" and (name.isupper() or _many_digits(value)))
+        one_type = whole and (kind == "strong" or (kind == "bare" and (name.isupper() or _many_digits(value))))
         if password and _short_password(value, one_type_ok=one_type):
             return True
     if len(value) < _ENV_MIN_MIXED or "/" in value or value.startswith("-"):
