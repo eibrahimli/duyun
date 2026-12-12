@@ -13,11 +13,11 @@
 ## Global Constraints
 
 - Each task gets its own branch, `task/<nn>-<a-few-words>` (Task 1: `task/01-hook-checks`), cut from `main`, or from the previous task's branch while that one is not merged yet. At the end of the task push the branch and open a pull request into `main` (into the previous task's branch when cut from it). The person merges; never merge, amend, rebase, squash or force-push.
-- Commit at the end of each task: `git add` the task's files plus `.worklog/`; the message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commit at the end of each task: `git add` the task's files plus `.worklog/`. Commit attribution is left to Claude Code's default behaviour; the person chooses the model for each task.
 - Python ≥ 3.9 standard library only. Every module starts with `from __future__ import annotations`; no `match`, no `X | Y` outside annotations.
 - Before every commit both pass: `python3 -m unittest discover -s tests -t . -q` and `/usr/bin/python3 -m unittest discover -s tests -t . -q` (3.9.6).
 - No network, no model calls. The only subprocess is `git -C <root> --no-optional-locks …`, read-only, with env `PATH`, `HOME`, `LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`.
-- Environment variables read: `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT`, `PROJECT_MEMORY_SESSION`; `PATH` and `HOME` are passed to git. Nothing else.
+- Environment variables read: `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT`, `PROJECT_MEMORY_SESSION`; `PATH` and `HOME` are passed to git. Nothing else is read. `CLAUDE_PLUGIN_ROOT` appears only in the `hooks.json` commands (Task 14), to locate the hook launcher; Python never reads it.
 - Never open `transcript_path`, `.env*`, key or credential files, `CLAUDE.local.md` or user-level files.
 - Project root: hooks use `CLAUDE_PROJECT_DIR`, else the payload's `cwd`. The CLI uses `PROJECT_MEMORY_ROOT`, else `CLAUDE_PROJECT_DIR`, else the git top level of its working folder, else that folder.
 - Layout: `.claude/project-memory/{permanent.md,temporary.md,history.md}` and `.state/` holding `.gitignore` (`*`), `.lock` (store lock), `project.json`, `<session>.json` and `<session>.lock`. Lock order: session lock, then store lock.
@@ -30,7 +30,7 @@
 
 1. **Shell commands the parser can't fully read** (unbalanced quotes, heredoc bodies, `bash -c`, env prefixes): nothing raises; heredoc bodies are never commands; an unparseable command yields no segments, so it never blocks. Tests in Task 4 and Task 12.
 2. **Memory files with git conflict markers or broken hand edits:** their entries never pause or block; one attention line names the file; nothing rewrites them; history still accepts appends. Tests in Task 2, Task 11 and Task 12.
-3. **Non-ASCII text, CRLF line endings, invalid UTF-8:** entries and instruction lines round-trip; in-place replacement keeps line endings. Tests in Task 2 and Task 7.
+3. **Non-ASCII text, CRLF line endings, invalid UTF-8:** entries and instruction lines round-trip; a rewrite keeps invalid bytes and line endings unchanged. Tests in Task 2 and Task 7.
 4. **Paths outside the project** (absolute, `..`, symlinks, imports such as `@../x` or `@.env`): never matched, read or written. Tests in Task 4, Task 7 and Task 12.
 5. **No git, or a folder that is not a repository:** nothing crashes; commit falls back to `none`; `merged` conditions stay active with evidence `git unavailable`; rename suggestions are skipped. Tests in Task 6 and Task 11.
 
@@ -110,6 +110,7 @@ File format, rendered exactly (`←` notes are not part of the file):
   - `test_missing_why_reported`, `test_duplicate_ids_reported`: the problem names the id and the field.
   - `test_damaged_file_never_rewritten`: `Store.read` on a file with a problem raises `HasProblems`; the bytes are unchanged.
   - `test_history_append`: `append` adds after the existing bytes, also when the file has problems.
+  - `test_invalid_utf8_survives_rewrite`: a file whose one entry holds an invalid byte in its `why`; `write` after changing another entry leaves that byte in place, byte for byte.
   - `test_event_renders_without_lifetime`: its first bullet is `- id: e-abcd · kind: event`.
   - `test_format_rule`: `- Use pnpm — one lockfile (J. Doe, 2026-12-08) [d-7kq2]`.
   - `test_write_creates_layout`: the first `write` creates the file and `.state/.gitignore` equal to `"*\n"`; no temporary files remain.
@@ -118,7 +119,7 @@ File format, rendered exactly (`←` notes are not part of the file):
   - `test_lock_timeout`: another process holds the lock → `Store(root, timeout=0.1)` raises `LockTimeout`.
   - `test_new_id`: matches `^d-[a-z2-7]{4}$`; never returns a taken id.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_store -v`. Expected: FAIL (`ModuleNotFoundError: project_memory.model`).
-- [ ] **Step 3:** Implement `model.py` and `store.py`. Lock: `fcntl.flock` on `.state/.lock`, `LOCK_EX | LOCK_NB` retried every 20 ms until `timeout`. `write`: compare the current bytes with those `read` saw (`ConcurrentEdit` on mismatch), write a temp file in the same folder, `fsync`, `os.replace`. `parse_entries` splits on `### ` headings, reads `- key: value` bullets, and splits the first, `by` and `guard` bullets on ` · `.
+- [ ] **Step 3:** Implement `model.py` and `store.py`. Lock: `fcntl.flock` on `.state/.lock`, `LOCK_EX | LOCK_NB` retried every 20 ms until `timeout`. `write`: compare the current bytes with those `read` saw (`ConcurrentEdit` on mismatch), write a temp file in the same folder, `fsync`, `os.replace`. `parse_entries` splits on `### ` headings, reads `- key: value` bullets, and splits the first, `by` and `guard` bullets on ` · `. Files are read as bytes and decoded with `errors="surrogateescape"`, and encoded the same way on write, so undecodable bytes survive a rewrite.
 - [ ] **Step 4:** Run both test commands from Global Constraints. Expected: PASS.
 - [ ] **Step 5:** Commit `solution/lib tests .worklog/`: `feat: add memory entry model and Markdown store`.
 
@@ -234,14 +235,14 @@ Rules: `date` ends when `today` is after it. `merged`: base defaults to `default
 - Produces:
   - `instructions.InstructionLine` dataclass `file: str, lineno: int, text: str, base: str, scoped: bool = False` — `text` without indent, list marker or trailing space; `base` is the folder its paths are relative to (`""` for root files and everything under `.claude/`, the folder of a nested `CLAUDE.md`); `scoped` for files under `.claude/rules/` whose front matter has `paths:`.
   - `instructions.find_instruction_files(root: str, nested: bool = True) -> list[str]` — `CLAUDE.md`, `.claude/CLAUDE.md`, nested `CLAUDE.md` when `nested` (from `git ls-files`, else a walk skipping `.git node_modules .venv venv dist build vendor __pycache__ .claude/project-memory`, at most 5 000 folders), `.claude/rules/**/*.md`, `AGENTS.md` only when there is no `CLAUDE.md`, then `@path` imports to depth 4. Imports outside the project, and imports named `.env*`, `*.pem`, `*.key`, `id_*` or containing `credential` or `secret`, are skipped. Never `CLAUDE.local.md`.
-  - `instructions.read_lines(root: str, files: list[str]) -> list[InstructionLine]` — skips front matter, fenced code and HTML comments; decodes with `errors="replace"`; accepts CRLF.
-  - `instructions.replace_line(root: str, file: str, old: str, new: str) -> None` — only files named `CLAUDE.md` among `find_instruction_files`; `old` equals the `text` of exactly one line; keeps indent, list marker and line ending; atomic, with a content check; raises `NotFound`, `Ambiguous`, `Refused`.
+  - `instructions.read_lines(root: str, files: list[str]) -> list[InstructionLine]` — skips front matter, fenced code and HTML comments; decodes with `errors="replace"` (for reading only, never written back); accepts CRLF.
+  - `instructions.replace_line(root: str, file: str, old: str, new: str) -> None` — only files named `CLAUDE.md` among `find_instruction_files`; `old` equals the `text` of exactly one line; works on the raw bytes, so every byte outside the replaced line, invalid UTF-8 included, is unchanged; keeps indent, list marker and line ending; atomic, with a content check; raises `NotFound`, `Ambiguous`, `Refused`.
   - `references.RefSource` dataclass `where: str, text: str, base: str, since: str = ""` (`where` like `CLAUDE.md:12` or `[t-9m4d]`; `since` a commit, `""` for no limit); `sources_from_lines(lines) -> list[RefSource]`; `sources_from_entries(entries) -> list[RefSource]` (the title, `since` = the entry's commit).
   - `references.Finding` dataclass `where, ref, problem, suggestion`; `references.extract_refs(text: str) -> list[tuple[str, str]]` (kinds `path`, `script`, `target`); `references.check_refs(root: str, sources: list[RefSource], renames: list[tuple[str, str, str]], files: list[str]) -> list[Finding]`.
 
 References: backticked spans and Markdown link targets. A path contains `/` or ends in a common source extension, has no spaces, is not a URL and has no glob characters; it resolves against `base`, then the root. Scripts: `npm run X`, `npm test`, `pnpm [run] X`, `yarn [run] X`, `bun run X`, skipping package-manager built-ins (`install i ci add remove uninstall update exec dlx init publish login version x create`), checked against `package.json` `scripts`. Targets: `make X`, checked against `^X\s*:` in `Makefile`. A missing path gets `renamed to <new> in <sha>` from `renames` newer than `since` (all of them when `since` is `""` or not listed), else `found at <path>` for a unique basename match in `files`.
 
-- [ ] **Step 1: Write the failing tests:** discovery order and the `AGENTS.md` fallback; an import inside the project is followed, `@../x` and `@.env` are not; front matter and fenced code skipped; `scoped` set for a rules file with `paths:`; a CRLF file with non-ASCII text and one invalid byte parses; `replace_line` keeps `- ` and `\r\n`; two identical lines → `Ambiguous`; `.claude/rules/a.md` and `CLAUDE.local.md` → `Refused`; ``extract_refs("Run `npm run test:unit` then `make lint`; see `scripts/deploy.sh`")`` → `[("script","test:unit"), ("target","lint"), ("path","scripts/deploy.sh")]`; a missing script → problem `missing script`; a committed rename → `renamed to bin/deploy.sh in <sha>`; a plain `mv` → `found at bin/deploy.sh`; globs and URLs never reported.
+- [ ] **Step 1: Write the failing tests:** discovery order and the `AGENTS.md` fallback; an import inside the project is followed, `@../x` and `@.env` are not; front matter and fenced code skipped; `scoped` set for a rules file with `paths:`; a CRLF file with non-ASCII text and one invalid byte parses; `replace_line` keeps `- ` and `\r\n` and leaves the invalid byte unchanged, byte for byte; two identical lines → `Ambiguous`; `.claude/rules/a.md` and `CLAUDE.local.md` → `Refused`; ``extract_refs("Run `npm run test:unit` then `make lint`; see `scripts/deploy.sh`")`` → `[("script","test:unit"), ("target","lint"), ("path","scripts/deploy.sh")]`; a missing script → problem `missing script`; a committed rename → `renamed to bin/deploy.sh in <sha>`; a plain `mv` → `found at bin/deploy.sh`; globs and URLs never reported.
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_instructions tests.test_references -v`. Expected: FAIL.
 - [ ] **Step 3:** Implement both modules.
 - [ ] **Step 4:** Run both test commands. Expected: PASS.

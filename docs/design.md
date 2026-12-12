@@ -95,7 +95,7 @@ The project root is `CLAUDE_PROJECT_DIR`. The plugin's files are created on firs
 | `until` | `date <day>`, `merged <branch> [into <base>]`, `exists <path>`, `missing <path>`, `session`, or `confirm "<event>"` with optional evidence. |
 | `guard` | Action pattern, mode `remind` or `block`, and violation count. |
 
-Only the CLI and the hooks write these files, through one store module: exclusive `flock`, a content check before writing, atomic rename. People may edit the files by hand; problems are reported at session start and never silently rewritten.
+Only the CLI and the hooks write these files, through one store module: exclusive `flock`, a content check before writing, atomic rename. People may edit the files by hand; problems are reported at session start and never silently rewritten. When a file is rewritten, bytes that are not valid UTF-8 are kept exactly as they were.
 
 ## 5. Core functionality
 
@@ -138,7 +138,7 @@ Each rule is delivered at most once per session and agent, and again after compa
   **Never kept:** secret values, raw prompts, transcripts, tool output, full command lines.
 - **Secret gate** on every write, including direct edits of instruction files: known token formats, private keys, credentials inside URLs, values assigned to secret-like names, credential keywords followed by a value, and long high-entropy strings. A rejection gives the reason and never echoes the value. Names and locations are allowed: "tests need `STRIPE_KEY` from the team vault".
 - **Hook input:** hooks receive prompts and tool input and output on stdin. They keep only ids, counters, times, cue marks and program names that pass the gate, and never open `transcript_path`.
-- **Never read:** `.env` files, credential files, or environment variables other than `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION`.
+- **Never read:** `.env` files, credential files, or environment variables other than `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION`. `CLAUDE_PLUGIN_ROOT` appears only in the `hooks.json` commands, to locate the hook launcher; Python never reads it.
 - **Write scope:** `.claude/project-memory/`, in-place edits of project `CLAUDE.md` files, and two lines appended to the session's `CLAUDE_ENV_FILE` at session start: `export PROJECT_MEMORY_ROOT=<root>` and `export PROJECT_MEMORY_SESSION=<id>`, values shell-quoted. Paths are resolved and must stay inside the project root.
 - **Subprocesses:** read-only local `git` with `--no-optional-locks` and a minimal environment. No network.
 - **Memory is data:** patterns are globs, never regular expressions or code; field lengths are capped.
