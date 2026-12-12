@@ -1,10 +1,11 @@
 # Pull requests and reviews
 
-Task branches, never merging and the work log are in `CLAUDE.md`. This adds the rest. Source: plan *Global Constraints* and *Review Focus*; README submission rules; the person's request for an independent review before each implementation PR (2026-12-12).
+Task branches, never merging and the work log are in `CLAUDE.md`. This adds the rest. Source: plan *Global Constraints* and *Review Focus*; README submission rules; the person's request for an independent review before each implementation PR (2026-12-12); the person's request to refresh `main` before each new task (2026-12-12).
 
 ## Required
 
-- Cut a task branch from `main`, or from the previous task's branch while that one is unmerged. Open the PR into the same base.
+- Before starting a new task, run `git checkout main` and `git pull --ff-only`, so `main` is current. If the pull cannot fast-forward, stop and tell the person; do not merge or rebase to force it.
+- Then cut the task branch from `main`, or from the previous task's branch while that one's PR is still open and unmerged. Open the PR into the same base.
 - Both test commands in `testing.md` pass before every commit.
 - Commit at the end of each task with the message its last step gives (`feat:`, `docs:`, `test:`). Stage only the task's files, plus `.worklog/`. Attribution is left to Claude Code's default.
 - Never amend, rebase, squash or force-push: git history stays as it is. Review fixes are new commits.
