@@ -35,6 +35,7 @@ _AFTER_GUARD = (("source", "source"), ("verified", "verified"), ("ended", "ended
 _OPTIONAL = _BEFORE_GUARD + _AFTER_GUARD
 _RESERVED = {"id", "why", "by", "guard"} | {key for key, _ in _OPTIONAL}
 # Ids quoted in problems; hand-written ids (the design example has `t-9m4d`) may use any digit.
+_KNOWN_KEYS = _RESERVED | {"kind", "lifetime"}
 _ID_SHAPE = re.compile(r"[a-z]-[a-z0-9]{1,12}")
 _LOCK_RETRY = 0.02
 
@@ -89,6 +90,8 @@ def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
     blocks: list[tuple[int, str, list[tuple[int, str]]]] = []
     for n, raw in enumerate(lines, 1):
         line = raw.rstrip(" \t")
+        if "\r" in line:
+            problems.append("line %d: stray carriage return" % n)
         if line.startswith("### ") or line == "###":
             blocks.append((n, line[4:].strip(), []))
         elif blocks:
@@ -112,6 +115,11 @@ def parse_entries(text: str) -> tuple[list[Entry], list[str]]:
     return entries, problems
 
 
+def _key_label(key: str) -> str:
+    """A key fit to quote in a problem: only known keys are named, hand-written ones never echoed."""
+    return "`%s`" % key if key in _KNOWN_KEYS else "a key"
+
+
 def _label_id(value: str, line: int) -> str:
     """An id fit to quote in a problem; anything else is named by its line, never echoed."""
     return value if _ID_SHAPE.fullmatch(value) else "at line %d" % line
@@ -128,7 +136,7 @@ def _parse_block(start: int, title: str, body: list[tuple[int, str]]) -> tuple[O
             problems.append("line %d: not a `- key: value` line" % n)
             continue
         if key in values:
-            problems.append("line %d: `%s` given twice" % (n, key))
+            problems.append("line %d: %s given twice" % (n, _key_label(key)))
             continue
         values[key] = value.strip()
 
@@ -142,18 +150,20 @@ def _parse_block(start: int, title: str, body: list[tuple[int, str]]) -> tuple[O
         fail("no title after `###`")
     for key, value in values.items():
         if value == "":
-            fail("missing `%s`" % key if key in ("id", "why", "by") else "empty `%s`" % key)
+            fail("missing `%s`" % key if key in ("id", "why", "by") else "empty value for %s" % _key_label(key))
 
     first = values.get("id", "")
     if first:
         parts = first.split(SEP)
         fields["id"] = parts[0].strip()
+        if not _ID_SHAPE.fullmatch(fields["id"]):
+            fail("`id` must be a short id such as d-7kq2")
         for part in parts[1:]:
             name, colon, value = part.partition(": ")
             if name in ("kind", "lifetime") and colon and name not in fields:
                 fields[name] = value.strip()
             else:
-                fail("unexpected `%s` in the id line" % name.strip())
+                fail("unexpected text in the id line")
     elif "id" not in values:
         fail("missing `id`")
 
@@ -216,17 +226,22 @@ def _parse_block(start: int, title: str, body: list[tuple[int, str]]) -> tuple[O
 
 
 def _check_renderable(e: Entry) -> None:
-    """Refuse an entry whose rendering would not parse back to itself."""
-    texts = [e.id, e.title, e.kind, e.lifetime, e.why, e.by, e.at, e.commit, e.applies, e.requires,
+    """Refuse an entry whose rendering would not parse back to itself.
+
+    Messages name the id only once it has the id shape, and never quote other values.
+    """
+    if not isinstance(e.id, str) or not _ID_SHAPE.fullmatch(e.id):
+        raise ValueError("entry id must be a short id such as d-7kq2")
+    texts = [e.title, e.kind, e.lifetime, e.why, e.by, e.at, e.commit, e.applies, e.requires,
              e.until, e.guard, e.mode, e.source, e.verified, e.ended, e.replaced_by]
     texts += list(e.extra.keys()) + list(e.extra.values())
     if any("\n" in t or "\r" in t for t in texts):
         raise ValueError("entry %s: a field holds a line break" % e.id)
-    for name in ("id", "title", "kind", "why", "by", "at", "commit"):
+    for name in ("title", "kind", "why", "by", "at", "commit"):
         if not getattr(e, name).strip():
             raise ValueError("entry %s: `%s` is empty" % (e.id, name))
-    if any(SEP in t for t in (e.id, e.at, e.commit)):
-        raise ValueError("entry %s: `id`, `at` and `commit` cannot hold %r" % (e.id, SEP))
+    if any(SEP in t for t in (e.at, e.commit)):
+        raise ValueError("entry %s: `at` and `commit` cannot hold %r" % (e.id, SEP))
     if e.kind not in KINDS:
         raise ValueError("entry %s: unknown kind" % e.id)
     if e.lifetime not in LIFETIMES and not (e.kind == "event" and e.lifetime == ""):
@@ -236,7 +251,7 @@ def _check_renderable(e: Entry) -> None:
     for key, value in e.extra.items():
         if (not key or key != key.strip() or ":" in key or key in _RESERVED
                 or key.startswith("#") or not value.strip()):
-            raise ValueError("entry %s: extra key %r cannot be stored" % (e.id, key))
+            raise ValueError("entry %s: an extra key cannot be stored" % e.id)
 
 
 def _entry_lines(e: Entry) -> list[str]:
@@ -264,10 +279,34 @@ def render_entries(name: str, entries: list[Entry]) -> str:
     """The whole file for `name`, in the layout of the plan (Task 2)."""
     if name not in NAMES:
         raise ValueError("unknown memory file: %r" % name)
-    out = "# %s\n\n%s\n" % (TITLES[name], NOTE)
-    for e in entries:
-        out += "\n" + "\n".join(_entry_lines(e)) + "\n"
-    return out
+    return "# %s\n\n%s\n" % (TITLES[name], NOTE) + _render_body(entries)
+
+
+def _render_body(entries: list[Entry]) -> str:
+    return "".join("\n" + "\n".join(_entry_lines(e)) + "\n" for e in entries)
+
+
+def _check_reads_back(name: str, entries: list[Entry]) -> None:
+    """Refuse entries whose rendering would not parse back to the same entries without problems."""
+    parsed, problems = parse_entries(render_entries(name, entries))
+    if problems:
+        raise ValueError("entries would be stored with problems: " + "; ".join(problems))
+    if parsed != list(entries):
+        raise ValueError("entries would not read back unchanged (whitespace, separators or unset fields)")
+
+
+def _kept_header(data: Optional[bytes]) -> Optional[str]:
+    """The text before the first entry of a file as read, so a rewrite keeps hand-written lines."""
+    if not data:
+        return None
+    text = _decode(data)
+    if text.startswith(BOM):
+        text = text[1:]
+    if _uses_crlf(data):
+        text = text.replace("\r\n", "\n")
+    found = re.search(r"^###(?: |$)", text, re.M)
+    head = (text[:found.start()] if found else text).rstrip("\n")
+    return head + "\n" if head.strip() else None
 
 
 # ---------------------------------------------------------------- files
@@ -297,6 +336,8 @@ def _read_bytes(path: str) -> Optional[bytes]:
             return f.read()
     except FileNotFoundError:
         return None
+    except OSError:
+        raise StoreError("%s cannot be read" % os.path.basename(path)) from None
 
 
 def _decode(data: bytes) -> str:
@@ -373,15 +414,19 @@ class Store:
         self.timeout = timeout
         self._fd: Optional[int] = None
         self._seen: dict[str, Optional[bytes]] = {}
+        self._damaged: set[str] = set()
 
     def __enter__(self) -> "Store":
         state = os.path.join(self.root, MEMORY_DIR, ".state")
         if not _inside(state, self.root):
             raise StoreError("the memory folder resolves outside the project")
-        os.makedirs(state, exist_ok=True)
-        if not _inside(state, self.root):
-            raise StoreError("the memory folder resolves outside the project")
-        fd = os.open(os.path.join(state, ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            os.makedirs(state, exist_ok=True)
+            if not _inside(state, self.root):
+                raise StoreError("the memory folder resolves outside the project")
+            fd = os.open(os.path.join(state, ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        except OSError:
+            raise StoreError("the store lock cannot be opened") from None
         deadline = time.monotonic() + self.timeout
         while True:
             try:
@@ -416,6 +461,7 @@ class Store:
                 os.close(self._fd)
                 self._fd = None
                 self._seen.clear()
+                self._damaged.clear()
 
     def _path(self, name: str) -> str:
         if self._fd is None:
@@ -426,25 +472,38 @@ class Store:
         """The file's entries. Raises `HasProblems` for a damaged file, which then cannot be written."""
         path = self._path(name)
         data = _read_bytes(path)
+        self._seen.pop(name, None)
+        self._damaged.discard(name)
         if data is None:
             self._seen[name] = None
             return []
         entries, problems = parse_entries(_decode(data))
         if problems:
-            self._seen.pop(name, None)
+            self._damaged.add(name)
             raise HasProblems(name, problems)
         self._seen[name] = data
         return entries
 
     def write(self, name: str, entries: list[Entry]) -> None:
-        """Replace the file's entries. Raises `ConcurrentEdit` if it changed since `read`."""
+        """Replace the file's entries. Raises `ConcurrentEdit` if it changed since `read`.
+
+        History is append-only: it is written only through `append`. Text before the
+        first entry is kept as it was read.
+        """
         path = self._path(name)
+        if name == "history":
+            raise ValueError("history is append-only; use append")
+        _check_reads_back(name, entries)
         current = _read_bytes(path)
+        if name in self._damaged:
+            raise ConcurrentEdit("%s.md has problems and is never rewritten" % name)
         if name not in self._seen and current is not None:
             raise ConcurrentEdit("%s.md was not read before writing" % name)
         if current != self._seen.get(name):
             raise ConcurrentEdit("%s.md changed since it was read" % name)
-        data = _encode(render_entries(name, entries), current)
+        header = _kept_header(current)
+        text = render_entries(name, entries) if header is None else header + _render_body(entries)
+        data = _encode(text, current)
         if data != current:
             _atomic_write(path, data)
         self._seen[name] = data
@@ -454,11 +513,12 @@ class Store:
         path = self._path(name)
         if not entries:
             return
+        _check_reads_back(name, entries)
         current = _read_bytes(path)
         if current is None or not current.strip():
             data = _encode(render_entries(name, entries), current)
         else:
-            blocks = "".join("\n" + "\n".join(_entry_lines(e)) + "\n" for e in entries)
+            blocks = _render_body(entries)
             prefix = "" if current.endswith(b"\n") else "\n"
             data = current + _encode(prefix + blocks, current, bom=False)
         _atomic_write(path, data)

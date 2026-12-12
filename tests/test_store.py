@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from tests import LIB
-from tests.helpers import TempProject
+from tests.helpers import TempProject, fake_secret
 
 from project_memory import model, store
 from project_memory.model import Entry
@@ -150,6 +150,25 @@ class ParseRenderTest(unittest.TestCase):
                 _, problems = store.parse_entries(text)
                 self.assertNotEqual(problems, [], label)
 
+    def test_problems_never_echo_hand_written_text(self) -> None:
+        secret = fake_secret("github")
+        cases = [
+            DESIGN_EXAMPLE.replace("lifetime: temporary", "lifetime: temporary · " + secret),
+            DESIGN_EXAMPLE + "- " + secret + ":\n",
+            DESIGN_EXAMPLE + "- " + secret + ": a\n- " + secret + ": a\n",
+            DESIGN_EXAMPLE.replace("t-9m4d", secret),
+            DESIGN_EXAMPLE + DESIGN_EXAMPLE.replace("t-9m4d", secret).replace("### Leave", "### Again"),
+            "# Title\n" + secret + "\n",
+        ]
+        for text in cases:
+            _, problems = store.parse_entries(text)
+            self.assertNotEqual(problems, [])
+            self.assertFalse(any(secret in p for p in problems), "a problem repeats hand-written text")
+
+    def test_stray_carriage_return_reported(self) -> None:
+        _, problems = store.parse_entries(DESIGN_EXAMPLE.replace("edits here", "edits\rhere"))
+        self.assertTrue(any("line 3" in p for p in problems), problems)
+
     def test_event_renders_without_lifetime(self) -> None:
         e = Entry(id="e-abcd", title="Replaced d-7kq2", kind="event", lifetime="", why="not stated",
                   by="J. Doe", at="2026-12-08T20:20+01:00")
@@ -269,6 +288,95 @@ class StoreTest(unittest.TestCase):
             after = p.read_bytes(PERMANENT)
             self.assertIn(b"- why: changed\r\n", after)
             self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
+
+    def test_write_refuses_entries_that_do_not_read_back(self) -> None:
+        bad_sets = [
+            [entry(), entry()],                      # duplicate ids
+            [entry(guard="edit `x` ·")],             # guard text ending in the separator
+            [entry(why=" padded ")],                 # whitespace that parsing strips
+            [entry(applies="")],                     # comes back as `project`
+            [entry(mode="block")],                   # guard mode without a guard
+            [entry(by="A ·")],                       # breaks the `by` bullet
+        ]
+        with TempProject(git=False) as p:
+            with store.Store(p.root) as s:
+                s.read("permanent")
+                s.write("permanent", [entry()])
+            before = p.read_bytes(PERMANENT)
+            for bad in bad_sets:
+                with self.subTest(bad=bad), store.Store(p.root) as s:
+                    s.read("permanent")
+                    with self.assertRaises(ValueError):
+                        s.write("permanent", bad)
+                    if len(bad) == 1:
+                        with self.assertRaises(ValueError):
+                            s.append("temporary", bad)
+                self.assertEqual(p.read_bytes(PERMANENT), before)
+            self.assertFalse(os.path.exists(p.path(store.MEMORY_DIR + "/temporary.md")))
+
+    def test_history_is_append_only(self) -> None:
+        with TempProject(git=False) as p:
+            with store.Store(p.root) as s:
+                self.assertEqual(s.read("history"), [])
+                with self.assertRaises(ValueError):
+                    s.write("history", [entry()])
+            self.assertFalse(os.path.exists(p.path(HISTORY)))
+
+    def test_text_before_first_entry_survives_rewrite(self) -> None:
+        with TempProject(git=False) as p:
+            text = store.render_entries("permanent", [entry(), entry("d-bbbb", "Other")])
+            head, rest = text.split("\n\n### Use pnpm", 1)
+            raw = (head + "\n<!-- team: keep sorted by area -->\n# Notes \udcff\n\n### Use pnpm" + rest)
+            p.write(PERMANENT, raw.encode("utf-8", "surrogateescape"))
+            with store.Store(p.root) as s:
+                entries = s.read("permanent")
+                entries[1].why = "changed"
+                s.write("permanent", entries)
+            after = p.read_bytes(PERMANENT)
+            self.assertTrue(after.startswith((head + "\n<!-- team: keep sorted by area -->\n# Notes ").encode() + b"\xff\n\n### Use pnpm\n"))
+            self.assertIn(b"- why: changed\n", after)
+
+    def test_bom_kept_and_append_keeps_crlf(self) -> None:
+        with TempProject(git=False) as p:
+            text = store.render_entries("permanent", [entry()])
+            p.write(PERMANENT, b"\xef\xbb\xbf" + text.replace("\n", "\r\n").encode())
+            with store.Store(p.root) as s:
+                entries = s.read("permanent")
+                entries[0].why = "changed"
+                s.write("permanent", entries)
+            after = p.read_bytes(PERMANENT)
+            self.assertTrue(after.startswith(b"\xef\xbb\xbf# Permanent"))
+            self.assertEqual(after.count(b"\xef\xbb\xbf"), 1)
+            self.assertIn(b"- why: changed\r\n", after)
+            p.write(HISTORY, store.render_entries("history", [entry()]).replace("\n", "\r\n"))
+            with store.Store(p.root) as s:
+                s.append("history", [entry("d-bbbb")])
+            hist = p.read_bytes(HISTORY)
+            self.assertNotIn(b"\n", hist.replace(b"\r\n", b""))
+            self.assertEqual([e.id for e in store.load(p.root, "history")[0]], ["d-7kq2", "d-bbbb"])
+
+    def test_damaged_read_then_write_names_the_problem(self) -> None:
+        with TempProject(git=False) as p:
+            p.write(PERMANENT, "<<<<<<< HEAD\n=======\n>>>>>>> x\n")
+            with store.Store(p.root) as s:
+                with self.assertRaises(store.HasProblems):
+                    s.read("permanent")
+                with self.assertRaises(store.ConcurrentEdit) as ctx:
+                    s.write("permanent", [])
+                self.assertIn("problems", str(ctx.exception))
+
+    def test_unreadable_paths_raise_store_error(self) -> None:
+        with TempProject(git=False) as p:
+            os.makedirs(p.path(PERMANENT))
+            with store.Store(p.root) as s, self.assertRaises(store.StoreError):
+                s.read("permanent")
+            self.assertTrue(store.load(p.root, "permanent")[1])
+        with TempProject(git=False) as p, TempProject(git=False) as other:
+            os.makedirs(p.path(store.MEMORY_DIR + "/.state"))
+            os.symlink(other.write("lock", ""), p.path(store.MEMORY_DIR + "/.state/.lock"))
+            with self.assertRaises(store.StoreError):
+                with store.Store(p.root):
+                    pass
 
     def test_concurrent_edit_detected(self) -> None:
         with TempProject(git=False) as p:
