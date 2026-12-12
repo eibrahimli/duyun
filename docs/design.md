@@ -220,7 +220,7 @@ D: decided by the project owner. P: proposed in the first review and approved. N
 
 ## 10. Open items
 
-- **Confirmed by spike** (Claude Code 2.1.312, `claude -p` with the flags of `./try-plugin`, 2026-12-08):
+- **Confirmed by spike** (Claude Code 2.1.340, `claude -p` with the flags of `./try-plugin`, 2026-12-08; hook payloads re-checked 2026-12-12):
   - `SessionStart` payload keys: `cwd`, `hook_event_name`, `session_id`, `source`, `transcript_path`. `CLAUDE_PROJECT_DIR` and `CLAUDE_ENV_FILE` are set; an `export` line appended to the env file reaches later Bash calls. The CLI root and session therefore come from `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION`; the fallbacks stay for a missing env file.
   - `PreToolUse` (Bash) keys: `cwd`, `effort`, `hook_event_name`, `permission_mode`, `prompt_id`, `session_id`, `tool_input` (`command`), `tool_name`, `tool_use_id`, `transcript_path`.
   - A failing Bash command fires `PostToolUseFailure` and no `PostToolUse`. Its keys add `duration_ms`, `error` (starts with `Exit code`) and `is_interrupt`. A passing command fires `PostToolUse` with `tool_response` (an object) and `tool_use_id`.
