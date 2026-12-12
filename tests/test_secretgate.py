@@ -338,6 +338,25 @@ class EnvValuesTest(unittest.TestCase):
             self.assertIsNone(find_secret(text))
             self.assertEqual(find_secret(text, p.root), "value from .env")
 
+    def test_short_lowercase_password_found_not_look_alikes(self) -> None:
+        # REDIS_PASSWORD=willow: one character type is enough after a password name.
+        pw = _chars(self.rng, 6, string.ascii_lowercase)
+        bare = _chars(self.rng, 7, string.ascii_lowercase)
+        with TempProject(git=False) as p:
+            p.write(".env", "\n".join([
+                "REDIS_PASSWORD=" + pw,
+                "PASSWORD=" + bare,
+                "REDIS_HOST=" + pw + "x",  # not a password name
+                "SMTP_PASS=" + pw + "y",  # a PASS name still needs two types
+                "ADMIN_PASSWORD=redacted",  # a placeholder word
+            ]) + "\n")
+            for text in ("note: " + pw + " is set", "it is " + pw + ".", "(" + pw + ")", "use " + bare):
+                with self.subTest(text=text):
+                    self.assertEqual(find_secret(text, p.root), "value from .env")
+            for text in (pw + "s grow here", "un" + pw, pw + "2", pw + "x", pw + "y", "a redacted line"):
+                with self.subTest(text=text):
+                    self.assertIsNone(find_secret(text, p.root))
+
     def test_env_file_variants_found(self) -> None:
         values = [self._pw() for _ in range(9)]
         with TempProject(git=False) as p:
@@ -365,7 +384,7 @@ class EnvValuesTest(unittest.TestCase):
     def test_ordinary_values_never_block(self) -> None:
         env = "\n".join([
             "NODE_ENV=production", "PORT=3000", "AWS_REGION=us-east-1", "DEBUG=true",
-            "APP_URL=https://app.example.com", "DB_HOST=db.internal", "DB_PASSWORD=postgres",
+            "APP_URL=https://app.example.com", "DB_HOST=db.internal", "PGHOST=postgres",
             "AUTH_PROVIDER=keycloak", "LOG_DIR=/var/log/checkout", "FEATURE_FLAGS=search,cart",
             "API_KEY=<your key>", "TOKEN=${GITHUB_TOKEN}", "SECRET=changeme", "EMPTY=", "JUST_A_NAME",
         ]) + "\n"
@@ -794,9 +813,14 @@ class EnvMemoryTest(unittest.TestCase):
     def test_short_env_passwords_found(self) -> None:
         short = "Zx" + "9q"
         with TempProject(git=False) as p:
-            p.write(".env", "DBPASS=" + short + "\nDB_PASSWORD=postgres\n")
+            p.write(".env", "DBPASS=" + short + "\nDB_HOST=postgres\n")
             self.assertEqual(find_secret("use " + short, p.root), "value from .env")
-            self.assertIsNone(find_secret("the db is postgres", p.root))
+            self.assertIsNone(find_secret("the db is postgres", p.root))  # a host name, not a password
+            # A common word is still a real password when a password name holds it.
+            p.write(".env", "DB_HOST=db.internal\nDB_PASSWORD=postgres\nADMIN_PWD=admin\n")
+            self.assertEqual(find_secret("the db is postgres", p.root), "value from .env")
+            self.assertEqual(find_secret("log in as admin", p.root), "value from .env")
+            self.assertIsNone(find_secret("the postgresql docs", p.root))  # a longer word
 
 
 def _flatten(obj: object) -> list:

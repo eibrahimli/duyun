@@ -245,10 +245,6 @@ def _password_kind(name: str) -> str:
     return ""
 
 
-def _is_password_name(name: str) -> bool:
-    return _password_kind(name) != ""
-
-
 def _many_digits(value: str) -> bool:
     return len(value) >= _MIN_VALUE and value.isdigit()
 
@@ -723,19 +719,24 @@ def _counts_as_secret(name: str, value: str) -> bool:
     """Only values worth refusing, so `production`, `3000` or `us-east-1` never block.
 
     A value counts when the gate flags it on its own; when it follows a name
-    ending in a secret word and is secret-like (4 characters are enough after a
-    password name) and not a URL, path or host name; or when it mixes
+    ending in a secret word and is secret-like, or is a short password as
+    `_scan` reads one in `NAME=value` (so `DB_PASSWORD=postgres` counts and
+    `DB_HOST=postgres` does not), and is not a URL, path or host name; or when it mixes
     uppercase, lowercase and digits the way random text does.
     """
     if _is_placeholder(value):
         return False
     if _scan(value) is not None:
         return True
-    password = _is_password_name(name)
+    kind = _password_kind(name)
+    password = kind != ""
     if _ends_like_secret_name(name) and not _is_location(value, hosts=not password):
         if _secret_like(value):
             return True
-        if password and _short_password(value, one_type_ok=False):
+        # Every .env line is NAME=value, so one character type is enough as in
+        # `_scan`: REDIS_PASSWORD=willow, PASSWORD=willow; SMTP_PASS needs two.
+        one_type = kind == "strong" or (kind == "bare" and (name.isupper() or _many_digits(value)))
+        if password and _short_password(value, one_type_ok=one_type):
             return True
     if len(value) < _ENV_MIN_MIXED or "/" in value or value.startswith("-"):
         return False
