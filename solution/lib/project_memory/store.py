@@ -14,7 +14,7 @@ import tempfile
 import time
 from typing import Optional
 
-from project_memory.model import KINDS, LIFETIMES, MODES, Entry
+from project_memory.model import ID_PREFIXES, KINDS, LIFETIMES, MODES, Entry
 
 MEMORY_DIR = ".claude/project-memory"
 NAMES = ("permanent", "temporary", "history")
@@ -34,9 +34,10 @@ _BEFORE_GUARD = (("applies", "applies"), ("requires", "requires"), ("until", "un
 _AFTER_GUARD = (("source", "source"), ("verified", "verified"), ("ended", "ended"), ("replaced by", "replaced_by"))
 _OPTIONAL = _BEFORE_GUARD + _AFTER_GUARD
 _RESERVED = {"id", "why", "by", "guard"} | {key for key, _ in _OPTIONAL}
-# Ids quoted in problems; hand-written ids (the design example has `t-9m4d`) may use any digit.
 _KNOWN_KEYS = _RESERVED | {"kind", "lifetime"}
-_ID_SHAPE = re.compile(r"[a-z]-[a-z0-9]{1,12}")
+# Plan Task 2: a prefix from `model.ID_PREFIXES`, `-`, then 4 characters. New ids use the
+# base32 alphabet; any digit is accepted so the design example `t-9m4d` stays valid.
+_ID_SHAPE = re.compile(r"[%s]-[a-z0-9]{4}" % "".join(ID_PREFIXES))
 _LOCK_RETRY = 0.02
 
 
@@ -312,21 +313,22 @@ def _kept_header(data: Optional[bytes]) -> Optional[str]:
 # ---------------------------------------------------------------- files
 
 
-def _inside(path: str, base: str) -> bool:
-    real = os.path.realpath(path)
-    return real == base or real.startswith(base.rstrip(os.sep) + os.sep)
+def _unlinked(path: str) -> bool:
+    """True when no part of `path` below the (already resolved) root is a symbolic link.
+
+    Links are refused even when they point inside the project: a linked `.state` or
+    memory folder could make a write land on a project file such as `.gitignore`.
+    """
+    return os.path.realpath(path) == path
 
 
 def _file_path(root: str, name: str) -> str:
-    """The path of a memory file, refused when it resolves outside the project."""
+    """The path of a memory file, refused when it or a folder above it is a link."""
     if name not in NAMES:
         raise ValueError("unknown memory file: %r" % name)
-    folder = os.path.join(root, MEMORY_DIR)
-    if not _inside(folder, root):
-        raise StoreError("the memory folder resolves outside the project")
-    path = os.path.join(folder, name + ".md")
-    if not _inside(path, os.path.realpath(folder)):
-        raise StoreError("%s.md resolves outside the memory folder" % name)
+    path = os.path.join(root, MEMORY_DIR, name + ".md")
+    if not _unlinked(path):
+        raise StoreError("%s.md or the memory folder is a symbolic link" % name)
     return path
 
 
@@ -361,7 +363,14 @@ def _encode(text: str, like: Optional[bytes], bom: bool = True) -> bytes:
     return data
 
 
-def _atomic_write(path: str, data: bytes) -> None:
+def _atomic_write(path: str, data: bytes, expected: Optional[bytes]) -> None:
+    """Write through a synced temp file and `os.replace`.
+
+    Just before the replace, the file is read again: if it no longer holds `expected`
+    (a hand edit landed while the save was being prepared), nothing is replaced and
+    `ConcurrentEdit` is raised. People's editors do not take the lock, so only the
+    instant between that check and the replace remains open.
+    """
     folder = os.path.dirname(path)
     try:
         mode = os.stat(path).st_mode & 0o777
@@ -374,6 +383,8 @@ def _atomic_write(path: str, data: bytes) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
+        if _read_bytes(path) != expected:
+            raise ConcurrentEdit("%s changed while it was being saved" % os.path.basename(path))
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -418,12 +429,12 @@ class Store:
 
     def __enter__(self) -> "Store":
         state = os.path.join(self.root, MEMORY_DIR, ".state")
-        if not _inside(state, self.root):
-            raise StoreError("the memory folder resolves outside the project")
+        if not _unlinked(state):
+            raise StoreError("the memory folder or its .state folder is a symbolic link")
         try:
             os.makedirs(state, exist_ok=True)
-            if not _inside(state, self.root):
-                raise StoreError("the memory folder resolves outside the project")
+            if not _unlinked(state):
+                raise StoreError("the memory folder or its .state folder is a symbolic link")
             fd = os.open(os.path.join(state, ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
         except OSError:
             raise StoreError("the store lock cannot be opened") from None
@@ -443,8 +454,11 @@ class Store:
         self._fd = fd
         try:
             ignore = os.path.join(state, ".gitignore")
-            if _read_bytes(ignore) != b"*\n":
-                _atomic_write(ignore, b"*\n")
+            if os.path.islink(ignore):
+                raise StoreError(".state/.gitignore is a symbolic link")
+            current = _read_bytes(ignore)
+            if current != b"*\n":
+                _atomic_write(ignore, b"*\n", current)
         except BaseException:
             self._release()
             raise
@@ -505,12 +519,18 @@ class Store:
         text = render_entries(name, entries) if header is None else header + _render_body(entries)
         data = _encode(text, current)
         if data != current:
-            _atomic_write(path, data)
+            _atomic_write(path, data, current)
         self._seen[name] = data
 
     def append(self, name: str, entries: list[Entry]) -> None:
-        """Add rendered entries after the existing bytes, without parsing the file."""
+        """Add rendered entries to history after the existing bytes, without parsing the file.
+
+        Only history accepts appends: appending to an active file could add an id it
+        already holds, which would leave the whole file with problems.
+        """
         path = self._path(name)
+        if name != "history":
+            raise ValueError("only history accepts appends; use read and write for %s" % name)
         if not entries:
             return
         _check_reads_back(name, entries)
@@ -521,6 +541,6 @@ class Store:
             blocks = _render_body(entries)
             prefix = "" if current.endswith(b"\n") else "\n"
             data = current + _encode(prefix + blocks, current, bom=False)
-        _atomic_write(path, data)
+        _atomic_write(path, data, current)
         if name in self._seen and self._seen[name] == current:
             self._seen[name] = data

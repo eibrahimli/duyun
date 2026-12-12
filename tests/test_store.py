@@ -169,6 +169,19 @@ class ParseRenderTest(unittest.TestCase):
         _, problems = store.parse_entries(DESIGN_EXAMPLE.replace("edits here", "edits\rhere"))
         self.assertTrue(any("line 3" in p for p in problems), problems)
 
+    def test_id_shape_follows_the_plan(self) -> None:
+        for good in ("t-9m4d", "d-7kq2", "l-aaaa", "g-2345", "e-abcd"):
+            with self.subTest(good=good):
+                entries, problems = store.parse_entries(DESIGN_EXAMPLE.replace("t-9m4d", good))
+                self.assertEqual((len(entries), problems), (1, []))
+        for bad in ("x-abcd", "d-abc", "d-abcde", "D-abcd", "d-ab_d", "d_abcd", "dd-abcd"):
+            with self.subTest(bad=bad):
+                _, problems = store.parse_entries(DESIGN_EXAMPLE.replace("t-9m4d", bad))
+                self.assertTrue(any("id" in p for p in problems), problems)
+                self.assertFalse(any(bad in p for p in problems), problems)
+                with self.assertRaises(ValueError):
+                    store.render_entries("permanent", [entry(bad)])
+
     def test_event_renders_without_lifetime(self) -> None:
         e = Entry(id="e-abcd", title="Replaced d-7kq2", kind="event", lifetime="", why="not stated",
                   by="J. Doe", at="2026-12-08T20:20+01:00")
@@ -310,9 +323,9 @@ class StoreTest(unittest.TestCase):
                         s.write("permanent", bad)
                     if len(bad) == 1:
                         with self.assertRaises(ValueError):
-                            s.append("temporary", bad)
+                            s.append("history", bad)
                 self.assertEqual(p.read_bytes(PERMANENT), before)
-            self.assertFalse(os.path.exists(p.path(store.MEMORY_DIR + "/temporary.md")))
+            self.assertFalse(os.path.exists(p.path(HISTORY)))
 
     def test_history_is_append_only(self) -> None:
         with TempProject(git=False) as p:
@@ -377,6 +390,97 @@ class StoreTest(unittest.TestCase):
             with self.assertRaises(store.StoreError):
                 with store.Store(p.root):
                     pass
+
+    def test_symlinked_state_folder_never_touches_project_files(self) -> None:
+        with TempProject(git=False) as p:
+            p.write(".gitignore", "node_modules/\n")
+            os.makedirs(p.path(store.MEMORY_DIR))
+            os.symlink(p.root, p.path(store.MEMORY_DIR + "/.state"))
+            with self.assertRaises(store.StoreError):
+                with store.Store(p.root):
+                    pass
+            self.assertEqual(p.read(".gitignore"), "node_modules/\n")
+            self.assertFalse(os.path.exists(p.path(".lock")))
+
+    def test_symlinked_memory_paths_inside_project_refused(self) -> None:
+        with TempProject(git=False) as p:
+            os.makedirs(p.path("notes"))
+            os.makedirs(p.path(".claude"))
+            os.symlink(p.path("notes"), p.path(store.MEMORY_DIR))
+            with self.assertRaises(store.StoreError):
+                with store.Store(p.root):
+                    pass
+            self.assertEqual(os.listdir(p.path("notes")), [])
+            self.assertTrue(store.load(p.root, "permanent")[1])
+        with TempProject(git=False) as p:
+            p.write(".gitignore", "node_modules/\n")
+            os.makedirs(p.path(store.MEMORY_DIR + "/.state"))
+            os.symlink(p.path(".gitignore"), p.path(store.MEMORY_DIR + "/.state/.gitignore"))
+            with self.assertRaises(store.StoreError):
+                with store.Store(p.root):
+                    pass
+            self.assertEqual(p.read(".gitignore"), "node_modules/\n")
+        with TempProject(git=False) as p:
+            p.write("rules.md", DESIGN_EXAMPLE)
+            os.makedirs(p.path(store.MEMORY_DIR))
+            os.symlink(p.path("rules.md"), p.path(PERMANENT))
+            self.assertEqual(store.load(p.root, "permanent")[0], [])
+            with store.Store(p.root) as s, self.assertRaises(store.StoreError):
+                s.read("permanent")
+
+    def _edit_during_save(self, p: TempProject, rel: str, action: "object") -> None:
+        """Run `action` while a hand edit lands on `rel` after the temp file is synced."""
+        real_fsync = os.fsync
+        state = {"done": False}
+
+        def fsync_then_edit(fd: int) -> None:
+            real_fsync(fd)
+            if not state["done"]:
+                state["done"] = True
+                with open(p.path(rel), "ab") as f:
+                    f.write(b"- owner: hand edit\n")
+
+        with mock.patch.object(store.os, "fsync", fsync_then_edit):
+            with self.assertRaises(store.ConcurrentEdit):
+                action()  # type: ignore[operator]
+        self.assertTrue(state["done"])
+        self.assertTrue(p.read_bytes(rel).endswith(b"- owner: hand edit\n"))
+        leftovers = [n for n in os.listdir(p.path(store.MEMORY_DIR)) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_hand_edit_during_write_is_kept(self) -> None:
+        with TempProject(git=False) as p:
+            with store.Store(p.root) as s:
+                s.read("permanent")
+                s.write("permanent", [entry()])
+            with store.Store(p.root) as s:
+                entries = s.read("permanent")
+                self._edit_during_save(p, PERMANENT, lambda: s.write("permanent", entries + [entry("d-bbbb")]))
+                with self.assertRaises(store.ConcurrentEdit):
+                    s.write("permanent", entries)
+            self.assertNotIn(b"d-bbbb", p.read_bytes(PERMANENT))
+
+    def test_hand_edit_during_append_is_kept(self) -> None:
+        with TempProject(git=False) as p:
+            with store.Store(p.root) as s:
+                s.append("history", [entry()])
+            with store.Store(p.root) as s:
+                self._edit_during_save(p, HISTORY, lambda: s.append("history", [entry("d-bbbb")]))
+            self.assertNotIn(b"d-bbbb", p.read_bytes(HISTORY))
+
+    def test_append_only_to_history(self) -> None:
+        with TempProject(git=False) as p:
+            with store.Store(p.root) as s:
+                s.read("permanent")
+                s.write("permanent", [entry()])
+            before = p.read_bytes(PERMANENT)
+            with store.Store(p.root) as s:
+                for name in ("permanent", "temporary"):
+                    with self.subTest(name=name), self.assertRaises(ValueError):
+                        s.append(name, [entry()])
+            self.assertEqual(p.read_bytes(PERMANENT), before)
+            self.assertEqual(store.load(p.root, "permanent"), ([entry()], []))
+            self.assertFalse(os.path.exists(p.path(store.MEMORY_DIR + "/temporary.md")))
 
     def test_concurrent_edit_detected(self) -> None:
         with TempProject(git=False) as p:
