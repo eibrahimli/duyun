@@ -102,7 +102,7 @@ File format, rendered exactly (`←` notes are not part of the file):
 - <extra key>: <value>                             ← sorted by key
 ```
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_store.py`:
+- [x] **Step 1: Write the failing tests** in `tests/test_store.py`:
   - `test_round_trip`: an `Entry` with every field set and a title containing `ə`, `ş`, `ü` → `render_entries` → `parse_entries` gives an equal entry and no problems.
   - `test_design_example_parses`: the §4 entry parses to `id="t-9m4d"`, `lifetime="temporary"`, ``guard="edit `src/pages/checkout/**`"``, `mode="remind"`, `violations=0`.
   - `test_unknown_keys_preserved`: `- owner: web team` survives a round trip in `extra`.
@@ -118,10 +118,17 @@ File format, rendered exactly (`←` notes are not part of the file):
   - `test_parallel_writers_lose_nothing`: 8 processes each add one entry through `Store` → 8 entries, no problems.
   - `test_lock_timeout`: another process holds the lock → `Store(root, timeout=0.1)` raises `LockTimeout`.
   - `test_new_id`: matches `^d-[a-z2-7]{4}$`; never returns a taken id.
-- [ ] **Step 2:** Run `python3 -m unittest tests.test_store -v`. Expected: FAIL (`ModuleNotFoundError: project_memory.model`).
-- [ ] **Step 3:** Implement `model.py` and `store.py`. Lock: `fcntl.flock` on `.state/.lock`, `LOCK_EX | LOCK_NB` retried every 20 ms until `timeout`. `write`: compare the current bytes with those `read` saw (`ConcurrentEdit` on mismatch), write a temp file in the same folder, `fsync`, `os.replace`. `parse_entries` splits on `### ` headings, reads `- key: value` bullets, and splits the first, `by` and `guard` bullets on ` · `. Files are read as bytes and decoded with `errors="surrogateescape"`, and encoded the same way on write, so undecodable bytes survive a rewrite.
-- [ ] **Step 4:** Run both test commands from Global Constraints. Expected: PASS.
-- [ ] **Step 5:** Commit `solution/lib tests .worklog/`: `feat: add memory entry model and Markdown store`.
+- [x] **Step 2:** Run `python3 -m unittest tests.test_store -v`. Expected: FAIL (`ModuleNotFoundError: project_memory.model`).
+  Result (2026-12-12): failed with `ModuleNotFoundError: No module named 'project_memory'`.
+- [x] **Step 3:** Implement `model.py` and `store.py`. Lock: `fcntl.flock` on `.state/.lock`, `LOCK_EX | LOCK_NB` retried every 20 ms until `timeout`. `write`: compare the current bytes with those `read` saw (`ConcurrentEdit` on mismatch), write a temp file in the same folder, `fsync`, `os.replace`. `parse_entries` splits on `### ` headings, reads `- key: value` bullets, and splits the first, `by` and `guard` bullets on ` · `. Files are read as bytes and decoded with `errors="surrogateescape"`, and encoded the same way on write, so undecodable bytes survive a rewrite.
+- [x] **Step 4:** Run both test commands from Global Constraints. Expected: PASS.
+  Result (2026-12-12): 44 tests pass on 3.14.5 and 3.9.6: the 15 above plus edge cases. After the independent review and the person's review, agreed in PR 4:
+  - ids: a prefix from `d t l g e`, `-`, then 4 characters; new ids use the base32 alphabet, and any digit is accepted so the §4 example `t-9m4d` stays valid. Other ids are a problem when parsed and refused when rendered.
+  - history is append-only: `write("history")` raises `ValueError`, and `append` accepts only `history`, so it cannot add a duplicate id to an active file.
+  - `write` and `append` refuse entries that would not read back unchanged; text before the first entry is kept on rewrite; problem messages quote only known keys and well-formed ids.
+  - no symbolic link is followed below the project root (memory folder, `.state`, `.state/.gitignore`, `.lock`, memory files), even one pointing inside the project; refused with `StoreError`.
+  - the file is read again just before `os.replace`; a hand edit made while the save was prepared raises `ConcurrentEdit` and is kept.
+- [x] **Step 5:** Commit `solution/lib tests .worklog/`: `feat: add memory entry model and Markdown store`.
 
 ### Task 3: Secret gate
 
