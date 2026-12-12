@@ -45,7 +45,7 @@ person ──► Claude session ──(Bash)──► project-memory CLI ──�
 | `skills/remember/SKILL.md` | When and how to record; body loaded on demand. |
 | `lib/` | Store, validation, scope matching, conditions, references, rule parsing, guards, hook handlers. |
 
-CLI subcommands read JSON on stdin and print one short result. `add`, `learn`, `broke`, `list` and `check` are pre-approved by the skill for the turn in which it is invoked. `replace`, `end` and `allow`, which change or relax rules, always go through the normal permission prompt.
+CLI subcommands read `key: value` lines on stdin, passed through a quoted heredoc, and print one short result. `add`, `learn`, `broke`, `list` and `check` are pre-approved by the skill for the turn in which it is invoked. `replace`, `end` and `allow`, which change or relax rules, always go through the normal permission prompt.
 
 | Event (matcher) | Work | Output |
 |---|---|---|
@@ -138,8 +138,8 @@ Each rule is delivered at most once per session and agent, and again after compa
   **Never kept:** secret values, raw prompts, transcripts, tool output, full command lines.
 - **Secret gate** on every write, including direct edits of instruction files: known token formats, private keys, credentials inside URLs, values assigned to secret-like names, credential keywords followed by a value, and long high-entropy strings. A rejection gives the reason and never echoes the value. Names and locations are allowed: "tests need `STRIPE_KEY` from the team vault".
 - **Hook input:** hooks receive prompts and tool input and output on stdin. They keep only ids, counters, times, cue marks and program names that pass the gate, and never open `transcript_path`.
-- **Never read:** `.env` files, credential files, or environment variables other than `CLAUDE_PROJECT_DIR` and `CLAUDE_PLUGIN_ROOT`.
-- **Write scope:** `.claude/project-memory/` and in-place edits of project `CLAUDE.md` files. Paths are resolved and must stay inside the project root.
+- **Never read:** `.env` files, credential files, or environment variables other than `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_ENV_FILE`, `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION`.
+- **Write scope:** `.claude/project-memory/`, in-place edits of project `CLAUDE.md` files, and two lines appended to the session's `CLAUDE_ENV_FILE` at session start: `export PROJECT_MEMORY_ROOT=<root>` and `export PROJECT_MEMORY_SESSION=<id>`, values shell-quoted. Paths are resolved and must stay inside the project root.
 - **Subprocesses:** read-only local `git` with `--no-optional-locks` and a minimal environment. No network.
 - **Memory is data:** patterns are globs, never regular expressions or code; field lengths are capped.
 - **Failure mode:** an internal error exits 0 with no decision, so a plugin fault never blocks work. Guards are exact for file tools and best effort for shell commands: they stop repeated mistakes and are not a security boundary.
@@ -220,5 +220,12 @@ D: decided by the project owner. P: proposed in the first review and approved. N
 
 ## 10. Open items
 
-- Confirm with a short spike before building on them: the `PostToolUseFailure` payload, the `Stop` follow-up (block with a reason, `stop_hook_active`), and skill `allowed-tools` matching for CLI calls that read JSON from a heredoc.
+- **Confirmed by spike** (Claude Code 2.1.340, `claude -p` with the flags of `./try-plugin`, 2026-12-08; hook payloads re-checked 2026-12-12):
+  - `SessionStart` payload keys: `cwd`, `hook_event_name`, `session_id`, `source`, `transcript_path`. `CLAUDE_PROJECT_DIR` and `CLAUDE_ENV_FILE` are set; an `export` line appended to the env file reaches later Bash calls. The CLI root and session therefore come from `PROJECT_MEMORY_ROOT` and `PROJECT_MEMORY_SESSION`; the fallbacks stay for a missing env file.
+  - `PreToolUse` (Bash) keys: `cwd`, `effort`, `hook_event_name`, `permission_mode`, `prompt_id`, `session_id`, `tool_input` (`command`), `tool_name`, `tool_use_id`, `transcript_path`.
+  - A failing Bash command fires `PostToolUseFailure` and no `PostToolUse`. Its keys add `duration_ms`, `error` (starts with `Exit code`) and `is_interrupt`. A passing command fires `PostToolUse` with `tool_response` (an object) and `tool_use_id`.
+  - `Stop` keys: `background_tasks`, `cwd`, `effort`, `hook_event_name`, `last_assistant_message`, `permission_mode`, `prompt_id`, `session_crons`, `session_id`, `stop_hook_active`, `transcript_path`. `{"decision": "block", "reason": …}` makes Claude continue with the reason as feedback; the next `Stop` has `stop_hook_active: true`. The plugin never reads `last_assistant_message`.
+  - Skills: invoking a plugin skill is itself a permission prompt (`Skill(<plugin>:<skill>)`). Once loaded, `allowed-tools: Bash(spike-cli add:*)` and `Bash(spike-cli add *)` both pre-approve `add` calls and nothing else (`end` still asks). The plugin `bin/` folder is on the Bash `PATH`.
+  - Call style: a heredoc whose body holds JSON is refused before it runs ("Contains brace with quote character (expansion obfuscation)"). JSON as one single-quoted argument runs, but breaks on an apostrophe in the text: Claude un-escapes `\u0027` and the quoting fails. A quoted heredoc of `key: value` lines runs and keeps apostrophes, double quotes, `;`, `#` and non-ASCII intact. **The CLI therefore reads `key: value` lines on stdin**; JSON stays accepted for tests.
+  - The permission check refuses a command that expands a variable (`echo $X`: "A variable in this command can't be checked before it runs"). Skill examples never use `$` in commands.
 - Left to implementation: CLI input schema, cue word lists, clear-rule verb list, entropy threshold, glob translation, digest wording.

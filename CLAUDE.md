@@ -2,6 +2,8 @@
 
 A hackathon entry: a Claude Code plugin, built in `solution/`. `./try-plugin <folder>` tries it on another project; `./check` checks the repo before hand-in.
 
+Each task of `docs/implementation-plan.md` goes on its own branch, `task/<nn>-<a-few-words>`; when the task is done, push it and open a pull request. Never merge it yourself.
+
 <work-log>
 <!-- DO NOT EDIT -->
 Keep a work log in `.worklog/` as you go. It is part of the hand-in.
