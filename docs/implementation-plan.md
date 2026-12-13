@@ -86,9 +86,11 @@ store    Scope(is_global, paths, commands, keywords)
          end(root, rule_id, reason, by, evidence=None, keep_text=True); set_field(root, rule_id, key, value)
 secrets  check(texts, root) -> Verdict(status, reasons)   status: clean | secret | failed
          find(text, root) -> list[Hit(start, end, reason)]
-globs    rel_path(root, path) -> str | None; match_path(pattern, rel) -> bool; pattern_error(kind, pattern) -> str | None
-         command_parts(cmd, cwd) -> list[Part(words, joiner, folder)] | None   (None = could not parse)
-         match_command(pattern, part) -> bool   (joiner: &&, ||, ;, | or None; folder: after any cd)
+globs    rel_path(root, path) -> str | None; match_path(pattern, rel, fold=None) -> bool   (fold: ignore case, default on macOS/Windows)
+         pattern_error(kind, pattern) -> str | None
+         command_parts(cmd, cwd) -> list[Part(words, joiner, folder, needs)] | None   (None = could not parse)
+         match_command(pattern, part) -> bool   (joiner: &&, ||, ;, | or None; folder: after any cd;
+                                                 needs: indices of earlier parts that succeeded whenever this one runs, O4)
 similar  find(root, text, scope, limit=5) -> list[Candidate(source, text, score, labels)]
 expiry   evaluate(root, rule, state) -> Outcome(status, evidence)              status: active | expired | unclear
 stale    find_refs(root, memory) -> list[Ref(source, kind, name)]              kind: path | script | target

@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from typing import Any, List, Optional, Pattern, Tuple, Union
+    from typing import Any, FrozenSet, List, Optional, Pattern, Tuple, Union
 
-Part = namedtuple("Part", "words joiner folder")
+Part = namedtuple("Part", "words joiner folder needs")
 Part.__doc__ = ("words: unquoted words, the executable's file name first; joiner: &&, ||, ;, | "
-                "or None; folder: working folder after any cd (None when unknown)")
+                "or None; folder: working folder after any cd (None when unknown); needs: "
+                "indices of earlier parts that succeeded whenever this one runs")
 
 MAX_DEPTH = 3
 MAX_COMMAND = 1024 * 1024
@@ -44,6 +45,11 @@ _WRAPPER_ARGS = {
     "time": frozenset({"-f", "-o"}),
     "command": frozenset(),
     "nohup": frozenset(),
+}
+# Options with which a wrapper runs no command: short letters, long names.
+_NO_RUN = {
+    "command": ("vV", ()),
+    "sudo": ("lveVK", ("--list", "--validate", "--edit", "--version", "--remove-timestamp")),
 }
 KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!"})
 # Words that may come before a ( … ) or { …; } group.
@@ -118,37 +124,27 @@ def _segments(pattern: str) -> List[str]:
     return out
 
 
-def _segment_rx(seg: str) -> str:
-    out = []
-    for c in seg:
-        if c == "*":
-            if not out or out[-1] != "[^/]*":
-                out.append("[^/]*")
-        elif c == "?":
-            out.append("[^/]")
-        else:
-            out.append(re.escape(c))
-    return "".join(out)
-
-
 @lru_cache(maxsize=512)
-def _path_rx(pattern: str, fold: bool) -> Optional[Pattern[str]]:
-    segs = _segments(pattern)
+def _path_glob(pattern: str, fold: bool) -> Optional[Tuple[Any, ...]]:
+    """Per folder level: None for ``**``, else the chunks of that name's glob."""
+    segs = _segments(_fold(pattern) if fold else pattern)
     if not segs:
         return None
-    rx = ""
-    last = len(segs) - 1
-    for i, seg in enumerate(segs):
-        if seg == "**":
-            if i < last:
-                rx += "(?:[^/]*/)*"
-            elif i == 0:
-                rx += ".*"
-            else:
-                rx = rx[:-1] + "(?:/.*)?"  # drop the "/" before it: the folder itself counts
+    return tuple(None if seg == "**" else tuple(_chunk(c) for c in re.sub(r"\*+", "*", seg).split("*"))
+                 for seg in segs)
+
+
+def _match_names(globs: Tuple[Any, ...], names: List[str]) -> bool:
+    """Match folder names level by level; ``**`` takes any number of levels, none included."""
+    reach = {0}  # how many names the globs so far can have used up
+    for g in globs:
+        if g is None:
+            reach = set(range(min(reach), len(names) + 1))
         else:
-            rx += _segment_rx(seg) + ("" if i == last else "/")
-    return re.compile(rx, re.DOTALL | (re.IGNORECASE if fold else 0))
+            reach = {j + 1 for j in reach if j < len(names) and _glob_match(g, names[j])}
+        if not reach:
+            return False
+    return len(names) in reach
 
 
 def match_path(pattern: str, rel: str, fold: Optional[bool] = None) -> bool:
@@ -159,14 +155,14 @@ def match_path(pattern: str, rel: str, fold: Optional[bool] = None) -> bool:
     if not isinstance(pattern, str) or not isinstance(rel, str):
         return False
     fold = FOLD_CASE if fold is None else fold
-    if fold:
-        pattern, rel = unicodedata.normalize("NFC", pattern), unicodedata.normalize("NFC", rel)
     while rel.startswith("./"):
         rel = rel[2:]
     if rel in ("", "."):
         return False
-    rx = _path_rx(pattern, fold)
-    return bool(rx and rx.fullmatch(rel))
+    globs = _path_glob(pattern, fold)
+    if globs is None:
+        return False
+    return _match_names(globs, (_fold(rel) if fold else rel).split("/"))
 
 
 def pattern_error(kind: str, pattern: str) -> Optional[str]:
@@ -634,7 +630,7 @@ def _after_wrapper(name: str, toks: List[List[Any]], i: int,
     """Tokens and index where the command after wrapper ``name`` starts; None if the
     wrapper doesn't run one (``command -v``). With ``split``, ``env -S STRING`` runs the
     words of STRING."""
-    with_arg = _WRAPPER_ARGS[name]
+    with_arg, no_run = _WRAPPER_ARGS[name], _NO_RUN.get(name, ("", ()))
     while i < len(toks) and toks[i][1] == "w" and toks[i][0].startswith("-"):
         opt = toks[i][0]
         i += 1
@@ -642,13 +638,15 @@ def _after_wrapper(name: str, toks: List[List[Any]], i: int,
             break
         if opt.startswith("--"):
             flag, eq, attached = opt.partition("=")
+            if flag in no_run[1]:
+                return None
             if flag not in with_arg:
                 continue
             value = attached if eq else None  # type: Optional[str]
         else:
-            if name == "command" and ("v" in opt or "V" in opt):
-                return None
             k = next((k for k in range(1, len(opt)) if "-" + opt[k] in with_arg), 0)
+            if any(c in no_run[0] for c in opt[1:k or len(opt)]):
+                return None
             if not k:
                 continue
             flag, value = "-" + opt[k], opt[k + 1:] or None
@@ -733,39 +731,67 @@ def _cd(folder: Optional[str], args: List[str]) -> Optional[str]:
     return posixpath.normpath(posixpath.join(folder, t))
 
 
+def _negated(tokens: List[List[Any]]) -> bool:
+    """Whether the command starts with ``!``, so its success means it failed."""
+    for text, kind, qpos in tokens:
+        if not (kind == "w" and qpos == len(text) and text in KEYWORDS):
+            return False
+        if text == "!":
+            return True
+    return False
+
+
 def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[str],
-             out: List[Part], later: List[Tuple[Any, int, Optional[str]]]) -> Optional[str]:
-    """Append the parts of ``seq`` to ``out``, queue nested commands, return the folder.
+             base: FrozenSet[int], out: List[Part],
+             later: List[Tuple[Any, int, Optional[str], FrozenSet[int]]]
+             ) -> Tuple[Optional[str], FrozenSet[int]]:
+    """Append the parts of ``seq`` to ``out`` and queue nested commands.
+
+    Returns the folder after ``seq`` and the parts known to have succeeded if its last
+    command did. ``base`` holds the parts that succeeded whenever ``seq`` runs.
 
     A cd counts for what follows it, except inside a pipeline, a ( … ) subshell or a
-    background (&) chain: there it lasts only until that ends."""
+    background (&) chain, where it lasts until that ends. A part after || runs where the
+    chain started, since what came before it failed."""
     chain = ("&&", "||", "|")
-    saved = folder
+    saved = start_folder = folder
+    start = ok = before = pipe_needs = base
+    pipe_join = None  # type: Optional[str]
     for k, (joiner, item) in enumerate(seq):
         nxt = seq[k + 1][0] if k + 1 < len(seq) else None
         piped = joiner == "|" or nxt == "|"
-        if item.bg and joiner not in chain:
-            saved = folder
+        if joiner not in chain:
+            start, start_folder = base, folder
+            if item.bg:
+                saved = folder
+        if joiner == "|":
+            needs = pipe_needs
+        else:
+            pipe_join, before = joiner, ok
+            needs = pipe_needs = ok if joiner == "&&" else start if joiner == "||" else base
+        here = start_folder if joiner == "||" else folder
         if isinstance(item, _Group):
-            start = len(out)
-            after = _flatten(item.body, item.depth, folder, out, later)
-            if len(out) > start:
-                out[start] = out[start]._replace(joiner=joiner)
-            later.extend((sub, d, folder) for sub, d in item.subs)
-            if not (item.subshell or piped):
-                folder = after
+            first = len(out)
+            after, own = _flatten(item.body, item.depth, here, needs, out, later)
+            if len(out) > first:
+                out[first] = out[first]._replace(joiner=joiner)
+            later.extend((sub, d, here, needs) for sub, d in item.subs)
+            if not (item.subshell or piped) and after != here:
+                folder = None if joiner == "||" else after
         else:
             words = _words(item.tokens)
-            out.append(Part(words, joiner, folder))
-            later.extend((sub, d, folder) for sub, d in item.subs)
+            own = needs if _negated(item.tokens) else needs | {len(out)}
+            out.append(Part(words, joiner, here, tuple(sorted(needs))))
+            later.extend((sub, d, here, needs) for sub, d in item.subs)
             script = _inline_script(words)
             if script is not None:
-                later.append((_Parser(script).parse(depth + 1), depth + 1, folder))
+                later.append((_Parser(script).parse(depth + 1), depth + 1, here, needs))
             if words and words[0] in ("cd", "pushd") and not piped:
-                folder = _cd(folder, words[1:])
+                folder = None if joiner == "||" else _cd(here, words[1:])
+        ok = before & own if pipe_join == "||" else own
         if item.bg and nxt not in chain:
-            folder = saved  # the background chain ends here
-    return folder
+            folder = saved
+    return folder, ok
 
 
 def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
@@ -779,13 +805,13 @@ def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
     try:
         seq = _Parser(cmd).parse(0)
         out = []  # type: List[Part]
-        later = []  # type: List[Tuple[Any, int, Optional[str]]]
-        _flatten(seq, 0, cwd or None, out, later)
+        later = []  # type: List[Tuple[Any, int, Optional[str], FrozenSet[int]]]
+        _flatten(seq, 0, cwd or None, frozenset(), out, later)
         k = 0
         while k < len(later):
-            sub, depth, folder = later[k]
+            sub, depth, folder, base = later[k]
             k += 1
-            _flatten(sub, depth, folder, out, later)
+            _flatten(sub, depth, folder, base, out, later)
         return out
     except (_Fail, RecursionError):
         return None

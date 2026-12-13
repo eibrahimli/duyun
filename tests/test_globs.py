@@ -178,9 +178,9 @@ class CommandMatching(unittest.TestCase):
 
     def test_bad_patterns_or_parts_never_match(self) -> None:
         self.assertFalse(globs.match_command("npm *", None))  # type: ignore[arg-type]
-        self.assertFalse(globs.match_command("npm *", Part([], None, ".")))
-        self.assertFalse(globs.match_command("", Part(["npm"], None, ".")))
-        self.assertFalse(globs.match_command("*", Part(["npm"], None, ".")))
+        self.assertFalse(globs.match_command("npm *", Part([], None, ".", ())))
+        self.assertFalse(globs.match_command("", Part(["npm"], None, ".", ())))
+        self.assertFalse(globs.match_command("*", Part(["npm"], None, ".", ())))
 
 
 class CommandParts(unittest.TestCase):
@@ -191,8 +191,8 @@ class CommandParts(unittest.TestCase):
 
     def test_cd_sets_the_folder_and_joiner(self) -> None:
         parts = self.parts("cd web && npm install")
-        self.assertEqual(parts[1], Part(["npm", "install"], "&&", "web"))
-        self.assertEqual(parts[0], Part(["cd", "web"], None, "."))
+        self.assertEqual(parts[1], Part(["npm", "install"], "&&", "web", (0,)))
+        self.assertEqual(parts[0], Part(["cd", "web"], None, ".", ()))
         abs_parts = self.parts("cd web && npm install", "/p/root")
         self.assertEqual(abs_parts[1].folder, "/p/root/web")
 
@@ -249,7 +249,7 @@ class CommandParts(unittest.TestCase):
         self.assertEqual(self.parts("command -v npm")[0].words, ["command", "-v", "npm"])
 
     def test_comments_and_continuations(self) -> None:
-        self.assertEqual(self.parts("npm test # npm install"), [Part(["npm", "test"], None, ".")])
+        self.assertEqual(self.parts("npm test # npm install"), [Part(["npm", "test"], None, ".", ())])
         self.assertEqual(self.parts("# only a comment"), [])
         self.assertEqual(self.parts("npm \\\n  test")[0].words, ["npm", "test"])
         self.assertEqual(self.parts('echo "a\\\nb"')[0].words, ["echo", "ab"])
@@ -313,7 +313,7 @@ class ReviewRegressions(ProjectCase):
                  ("git commit -m *a*a*a*b", "git commit -m " + "a" * 100000))
         for pattern, cmd in cases:
             start = time.perf_counter()
-            self.assertFalse(globs.match_command(pattern, Part(cmd.split(" "), None, ".")))
+            self.assertFalse(globs.match_command(pattern, Part(cmd.split(" "), None, ".", ())))
             self.assertLess(time.perf_counter() - start, 0.5, pattern)
         self.assertTrue(matches("git commit -m *a*b", "git commit -m xaxb"))
         self.assertTrue(matches("npm i? *", "npm ix d"))
@@ -381,7 +381,7 @@ class ReviewRegressions(ProjectCase):
         def folders(cmd: str) -> list:
             return [p.folder for p in self.parts_of(cmd)]
         self.assertEqual(folders("cd web && npm i & npm test"), [".", "web", "."])
-        self.assertEqual(folders("cd web || true & npm test"), [".", "web", "."])
+        self.assertEqual(folders("cd web || true & npm test"), [".", ".", "."])
         self.assertEqual(folders("cd web; npm i & npm test"), [".", "web", "web"])
         for cmd in ("env --split-string='npm i'", "env -S \"'npm' i\"", "env -S '-i npm i'",
                     "echo $(( $(npm i) + 1 ))", "echo $(( `npm i` ))"):
@@ -415,6 +415,71 @@ class ReviewRegressions(ProjectCase):
                     "env -S 'npm i'", "env -iS 'npm i'", "bash -O extglob -c 'npm i'",
                     "sudo -- npm i", "exec -cl npm i"):
             self.assertTrue(matches("npm i", cmd), cmd)
+
+
+class MergeChecks(ProjectCase):
+    """Cases checked before merging T03, and the needs field (gating through && chains)."""
+
+    def parts_of(self, cmd: str) -> list:
+        parts = globs.command_parts(cmd, ".")
+        self.assertIsNotNone(parts, repr(cmd))
+        return parts
+
+    def test_or_branch_after_cd_runs_where_cd_failed(self) -> None:
+        def folders(cmd: str) -> list:
+            return [p.folder for p in self.parts_of(cmd)]
+        self.assertEqual(folders("cd web || npm install"), [".", "."])
+        self.assertEqual(folders("cd web || exit 1; npm install"), [".", ".", "web"])
+        self.assertEqual(folders("cd web && npm i || npm ci"), [".", "web", "."])
+        self.assertEqual(folders("cd a || cd b; x"), [".", ".", None])
+
+    def test_sudo_that_runs_nothing(self) -> None:
+        for cmd in ("sudo -l npm install", "sudo -lU bob npm install", "sudo --list npm install",
+                    "sudo -e npm install", "sudo -v"):
+            self.assertFalse(matches("npm install*", cmd), cmd)
+        self.assertTrue(matches("npm install*", "sudo -E npm install"))
+
+    def test_negation_and_leading_redirects(self) -> None:
+        self.assertTrue(matches("make lint", "! make lint"))
+        for cmd in ("> log npm install", "2>/dev/null npm install", "&>log npm install",
+                    "<in npm install", '>"$LOG" npm install', "A=1 >log npm install"):
+            self.assertEqual(self.parts_of(cmd)[0].words, ["npm", "install"], cmd)
+
+    def test_repeated_wildcards_in_path_globs(self) -> None:
+        self.assertTrue(globs.match_path("src/***.ts", "src/a.ts", fold=False))
+        self.assertFalse(globs.match_path("src/***.ts", "src/a/b.ts", fold=False))
+        self.assertTrue(globs.match_path("**/**/*.ts", "a/b/c.ts", fold=False))
+        self.assertTrue(globs.match_path("src/**/**/x.ts", "src/x.ts", fold=False))
+        self.assertTrue(globs.match_path("a/**b/*.ts", "a/xb/c.ts", fold=False))
+        self.assertFalse(globs.match_path("a/**b/*.ts", "a/x/yb/c.ts", fold=False))
+        self.assertFalse(globs.match_path("**/*/**/*.ts", "a.ts", fold=False))
+        self.assertTrue(globs.match_path("**/*/**/*.ts", "a/b.ts", fold=False))
+        deep = "/".join(["d"] * 60) + "/y.ts"
+        for pattern, rel in (("*a*a*a*a*a*a*b", "a" * 255), ("x/*a*a*a*a*a*a*a*a*b/**", "x/" + "a" * 255),
+                             ("**/" * 20 + "x/*.ts", deep), ("**/d/" * 10 + "z.ts", deep)):
+            for fold in (False, True):
+                start = time.perf_counter()
+                self.assertFalse(globs.match_path(pattern, rel, fold=fold))
+                self.assertLess(time.perf_counter() - start, 0.05, pattern)
+
+    def test_needs(self) -> None:
+        def needs(cmd: str) -> list:
+            return [p.needs for p in self.parts_of(cmd)]
+        self.assertEqual(needs("a && b"), [(), (0,)])
+        self.assertEqual(needs("a; b"), [(), ()])
+        self.assertEqual(needs("a && b && c"), [(), (0,), (0, 1)])
+        self.assertEqual(needs("a && b || c"), [(), (0,), ()])
+        self.assertEqual(needs("a || b && c"), [(), (), ()])
+        self.assertEqual(needs("a && b || c && d"), [(), (0,), (), ()])
+        self.assertEqual(needs("a | b && c"), [(), (), (1,)])
+        self.assertEqual(needs("a && b | c && d"), [(), (0,), (0,), (0, 2)])
+        self.assertEqual(needs("! a && b"), [(), ()])
+        self.assertEqual(needs("a & b"), [(), ()])
+        self.assertEqual(needs("npm test && (cd web; deploy)"), [(), (0,), (0,)])
+        self.assertEqual(needs("npm test && { npm run build && deploy; }"), [(), (0,), (0, 1)])
+        self.assertEqual(needs("(a && b) && c"), [(), (0,), (0, 1)])
+        self.assertEqual(needs("a && echo $(b && c)"), [(), (0,), (0,), (0, 2)])
+        self.assertEqual(needs("a && bash -c 'b && c'"), [(), (0,), (0,), (0, 2)])
 
 
 if __name__ == "__main__":
