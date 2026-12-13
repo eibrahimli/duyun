@@ -339,15 +339,15 @@ def _stdin(stdin: Optional[IO[bytes]]) -> bytes:
 
 def _withhold(root: Path, texts: List[str], shown: Optional[List[str]] = None) -> List[str]:
     """What to print for each text: shown[i] (default texts[i]), or a note naming the
-    detector if texts[i] holds a secret or can't be checked. texts are checked as
-    written, before any whitespace is squeezed, so `.env` values still match. Memory
-    and instruction files may hold a secret a person wrote; it is never printed."""
+    detector if texts[i] as written or shown[i] as printed (whitespace squeezed, file
+    names included) holds a secret or can't be checked. Memory and instruction files,
+    and their names, may hold a secret a person wrote; it is never printed."""
     shown = list(texts) if shown is None else shown
-    if not texts or secrets.check(texts, root).status == secrets.CLEAN:
+    if not texts or secrets.check(list(texts) + list(shown), root).status == secrets.CLEAN:
         return shown
     out = []
     for text, show in zip(texts, shown):
-        verdict = secrets.check([text], root)
+        verdict = secrets.check([text, show], root)
         out.append(show if verdict.status == secrets.CLEAN else
                    "[text withheld: %s]" % ", ".join(verdict.reasons))
     return out
@@ -358,17 +358,33 @@ def _screen(root: Path, rule: store.Rule, memory: store.Memory, ignore: Sequence
     """Refuse an exact duplicate, and any similar rule not marked distinct."""
     dup = similar.duplicate_of(root, rule, ignore=dup_ignore)
     if dup:
-        raise Refuse("nsit: not saved: %s is an exact duplicate of this rule. Use it as it is, or ask the user "
-                     "before `nsit replace %s`." % (dup, dup))
+        msg = ("nsit: not saved: %s is an exact duplicate of this rule. Use it as it is, or ask the user before "
+               "`nsit replace %s`." % (dup, dup))
+        raise Refuse(_withhold(root, [dup], [msg])[0])
     found = similar.find(root, rule.title, rule.scope, ignore=ignore)
     if found:
         lines = ["nsit: not saved. Similar instructions already exist:"]
-        for c, text in zip(found, _withhold(root, [c.text for c in found], [_one_line(c.text) for c in found])):
-            lines.append("  %s (%s): %s" % (c.source, ", ".join(c.labels), text))
-        lines.append("If the new rule means something else, run the same command again with --distinct for each "
-                     "(for example --distinct %s). If it supersedes one, ask the user, then use "
-                     "`nsit replace <ID or FILE:LINE>`." % found[0].source)
+        lines += ["  %s (%s): %s" % (src, ", ".join(c.labels), text) for c, src, text in _safe(root, found)]
+        lines.append("If the new rule means something else, run the same command again with --distinct <ID or "
+                     "FILE:LINE> for each. If it supersedes one, ask the user, then use "
+                     "`nsit replace <ID or FILE:LINE>`.")
         raise Refuse("\n".join(lines))
+
+
+def _safe(root: Path, found: List[similar.Candidate]) -> List[Tuple[similar.Candidate, str, str]]:
+    """Each candidate with its source and text as they may be printed: a file name or
+    text holding a secret is replaced by a note."""
+    sources = _withhold(root, [c.source for c in found])
+    texts = _withhold(root, [c.text for c in found], [_one_line(c.text) for c in found])
+    return list(zip(found, sources, texts))
+
+
+def _recheck(root: Path, rule: store.Rule, ignore: Sequence[str] = ()) -> None:
+    """Under the write lock: refuse if another nsit run saved the same rule meanwhile."""
+    skip = {i.lower() for i in ignore}
+    for other in store.load(root).rules:
+        if other.id.lower() not in skip and similar.is_duplicate(rule, other):
+            raise Refuse("nsit: not saved: %s, saved just now, is an exact duplicate of this rule." % other.id)
 
 
 def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int:
@@ -380,7 +396,9 @@ def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int
     memory = store.load(root)
     distinct = _distinct(root, opts.get("distinct", []), memory)
     _screen(root, rule, memory, distinct)
-    stored = store.add(root, rule._replace(distinct=distinct))
+    with store._exclusive(root):  # re-entrant: store.add takes it again inside
+        _recheck(root, rule)
+        stored = store.add(root, rule._replace(distinct=distinct))
     name = store.TEMPORARY if stored.kind == "temporary" else store.PERMANENT
     _write("nsit: saved %s in %s/%s." % (stored.id, store.MEMORY_REL, name))
     _warn_size(root, name)
@@ -409,10 +427,13 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         old = next((r for r in memory.rules if r.id.lower() == target.lower()), None)
         if old is None:
             raise Refuse("nsit: there is no active rule %s (check `nsit list`); nothing was changed." % target)
-        distinct = tuple(dict.fromkeys(old.distinct + _distinct(root, opts.get("distinct", []), memory)))
-        linked = [r.id for r in memory.rules if old.id.lower() in {d.lower() for d in r.distinct}]
-        _screen(root, rule, memory, (old.id,) + distinct + tuple(linked), dup_ignore=(old.id,))
-        stored = store.replace(root, old.id, rule._replace(distinct=distinct))
+        linked = tuple(r.id for r in memory.rules if old.id.lower() in {d.lower() for d in r.distinct})
+        # the new rule gets a new ID: carry the old one's pairs, both directions, so they stay distinct
+        distinct = tuple(dict.fromkeys(old.distinct + linked + _distinct(root, opts.get("distinct", []), memory)))
+        _screen(root, rule, memory, (old.id,) + distinct, dup_ignore=(old.id,))
+        with store._exclusive(root):
+            _recheck(root, rule, ignore=(old.id,))
+            stored = store.replace(root, old.id, rule._replace(distinct=distinct))
         _write("nsit: replaced %s with %s; the old rule is in %s/%s." % (old.id, stored.id, store.MEMORY_REL,
                                                                           store.HISTORY))
         return 0
@@ -430,10 +451,17 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         raise Refuse("nsit: that line doesn't exist; nothing was changed.")
     lead = re.match(r"\s*(?:[-*+]|\d+[.)])?\s*", line).group(0)
     new = lead + rule.title
-    line = _withhold(root, [line])[0]
-    _write("nsit: %s:%d is an instruction line, so nsit records nothing. Propose this exact edit to the user, and "
+    squeezed = _one_line(line)
+    checked = _withhold(root, [line], [squeezed])[0]  # the raw line and how it reads once spaces collapse
+    line = line if checked == squeezed else checked
+    msg = ("nsit: %s:%d is an instruction line, so nsit records nothing. Propose this exact edit to the user, and "
            "make it only with their OK:\n  file: %s, line %d\n  old: %s\n  new: %s" % (rel, lineno, rel, lineno,
-                                                                                     line, new))
+                                                                                    line, new))
+    withheld = _withhold(root, [rel], [msg])[0]
+    if withheld != msg:
+        raise Refuse("nsit: the file name holds a secret %s, so nsit won't print it; ask the user to rename the "
+                     "file. Nothing was changed." % withheld)
+    _write(msg)
     return 0
 
 
@@ -508,8 +536,8 @@ def _cmd_similar(root: Path, args: Sequence[str]) -> int:
     if not found:
         _write("nsit: nothing similar found.")
         return 0
-    for c, shown in zip(found, _withhold(root, [c.text for c in found], [_one_line(c.text) for c in found])):
-        _write("%s  %.2f  %s: %s" % (c.source, c.score, ", ".join(c.labels), shown))
+    for c, src, text in _safe(root, found):
+        _write("%s  %.2f  %s: %s" % (src, c.score, ", ".join(c.labels), text))
     return 0
 
 
@@ -548,6 +576,9 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
         _write(str(e), err=True)
         return 1
     except store.Refused as e:
+        _write(e.notice, err=True)
+        return 1
+    except env.Unsafe as e:
         _write(e.notice, err=True)
         return 1
     except Exception as e:  # noqa: BLE001 - the text may hold input; name the type only

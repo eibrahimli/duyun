@@ -536,3 +536,63 @@ class ReviewRegressionTests(CliCase):
     def test_email_without_a_dot_is_refused(self) -> None:
         before = self.hashes()
         self.assertRefused(self.add("title: Use pnpm\nwhy: x\nby: Jane <jane@localhost>\nkeyword: install\n"), before)
+
+
+class SecondReviewRegressionTests(CliCase):
+    def test_secret_in_instruction_file_name_is_not_printed(self) -> None:
+        secret = fake_secret()
+        rules = self.project / ".claude" / "rules"
+        rules.mkdir(parents=True)
+        (rules / (secret + ".md")).write_text("- Always run tests before commit\n", encoding="utf-8")
+        out = self.ok(self.nsit("similar", "never", "run", "tests", "before", "commit"))
+        self.assertNotIn(secret, out)
+        self.assertIn("withheld", out)
+        proc = self.add("title: never run tests before commit\nwhy: slow\ncommand: git commit *\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn(secret, proc.stdout.decode() + proc.stderr.decode())
+        proc = self.add("title: Always run tests before commit\nwhy: x\nglobal: yes\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn(secret, proc.stdout.decode() + proc.stderr.decode())
+
+    def test_text_squeezed_into_a_secret_is_not_printed(self) -> None:
+        line = "- Never share the staging password: hunter2X with anyone\n"
+        (self.project / "CLAUDE.md").write_text(line, encoding="utf-8")
+        out = self.ok(self.nsit("similar", "Never", "share", "the", "staging", "password", "with", "anyone"))
+        self.assertIn("CLAUDE.md:1", out)
+        self.assertNotIn("hunter2X", out)
+        proc = self.nsit("replace", "CLAUDE.md:1", stdin=b"title: Ask for the staging login\nglobal: yes\n")
+        self.assertNotIn("hunter2X", proc.stdout.decode() + proc.stderr.decode())
+        self.mem.mkdir(parents=True)
+        (self.mem / "permanent.md").write_text("## R-abc123: Keep the password: hunter2X safe\n- scope: global\n",
+                                               encoding="utf-8")
+        out = self.ok(self.nsit("list"))
+        self.assertIn("R-abc123", out)
+        self.assertNotIn("hunter2X", out)
+
+    def test_distinct_survives_why_only_replacements(self) -> None:
+        self.ok(self.add("title: Always run tests before commit\nwhy: CI\ncommand: git commit *\n"))
+        a = self.rules()[0].id
+        self.ok(self.add("title: never run tests before commit\nwhy: slow\ncommand: git commit *\n", "--distinct", a))
+        b = self.rules()[1].id
+        self.ok(self.nsit("replace", a, stdin=b"title: Always run tests before commit\nwhy: CI needs it\n"
+                                             b"command: git commit *\n"))
+        self.ok(self.nsit("replace", b, stdin=b"title: never run tests before commit\nwhy: far too slow\n"
+                                             b"command: git commit *\n"))
+        a2 = next(r.id for r in self.rules() if r.title.startswith("Always"))
+        self.ok(self.nsit("replace", a2, stdin=b"title: Always run tests before commit\nwhy: CI again\n"
+                                              b"command: git commit *\n"))
+        self.assertEqual(len(self.rules()), 2)
+
+    def test_concurrent_add_saves_a_rule_once(self) -> None:
+        text = b"title: Use pnpm, not npm\nwhy: lockfile\nkeyword: install\n"
+        real_screen = cli._screen
+
+        def racing_screen(root, rule, *args, **kw):
+            real_screen(root, rule, *args, **kw)
+            store.add(root, rule)  # another nsit add finishes between the check and the write
+
+        with mock.patch.object(cli, "_screen", racing_screen):
+            code, out, err = self.run_cli("add", stdin=text)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("duplicate", out + err)
+        self.assertEqual(len(self.rules()), 1)
