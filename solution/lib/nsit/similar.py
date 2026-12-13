@@ -50,10 +50,23 @@ _BACKTICKED = re.compile(r"`+([^`]+)`+")
 _LIST_MARK = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
 _EMPHASIS = re.compile(r"\A(?:\*\*|__|\*|_)(.*?)(?:\*\*|__|\*|_)\Z")
 _FENCE = re.compile(r"\s*(`{3,}|~{3,})")
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_FRONT_PATHS = re.compile(r"paths[ \t]*:[ \t]*(.*)\Z")
 _IGNORE_LINE = re.compile(r"(.+):(\d+) #([0-9a-f]{6,64})\Z")
 
 
 # ---------------------------------------------------------------- instruction files
+
+def normalize_rel(rel: str) -> Optional[str]:
+    """A project-relative path in one spelling (no ``./``, no doubled ``/``), or None if
+    it is empty, absolute, has a ``..`` part or a control character."""
+    if not isinstance(rel, str) or not rel or rel.startswith(("/", "~")) or _CTRL.search(rel):
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
 
 def is_instruction(rel: str) -> bool:
     """CLAUDE.md at any depth, .claude/CLAUDE.md and .claude/rules/**/*.md, outside the
@@ -73,7 +86,10 @@ def is_private(root: Union[str, Path], rel: str) -> bool:
 
 
 def _private(root: Path, rel: str, listed: bool) -> bool:
-    """listed: git already listed rel as not ignored."""
+    """listed: git already listed rel as not ignored. A path that isn't normalised, or a
+    symlink to anything but an instruction or Markdown file, counts as private too."""
+    if normalize_rel(rel) != rel:
+        return True
     if rel.rsplit("/", 1)[-1].casefold() == PRIVATE_NAME:
         return True
     real = Path(os.path.realpath(str(root / rel)))
@@ -82,6 +98,8 @@ def _private(root: Path, rel: str, listed: bool) -> bool:
     try:
         real_rel = real.relative_to(root).as_posix()
     except ValueError:
+        return True
+    if not (is_instruction(real_rel) or real_rel.endswith(".md")):
         return True
     home = os.environ.get("HOME")
     if home:
@@ -135,6 +153,7 @@ def _read_lines(root: Path, rel: str) -> Optional[List[str]]:
 def instruction_line(root: Union[str, Path], rel: str, lineno: int) -> Optional[str]:
     """Line lineno (from 1) of a readable instruction file, or None."""
     root = Path(root).resolve()
+    rel = normalize_rel(rel) or ""
     if not is_instruction(rel) or is_private(root, rel):
         return None
     lines = _read_lines(root, rel)
@@ -161,9 +180,7 @@ def _instruction_entries(root: Path) -> Iterator[_Entry]:
         lines = _read_lines(root, rel)
         if not lines:
             continue
-        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        scope = (store.Scope(False, (folder + "/**",)) if folder and not rel.startswith(".claude/")
-                 else store.Scope(True))
+        scope = _file_scope(rel, lines)
         fence = None  # type: Optional[str]
         front = bool(lines) and lines[0].strip() == "---"
         for n, line in enumerate(lines, 1):
@@ -185,6 +202,45 @@ def _instruction_entries(root: Path) -> Iterator[_Entry]:
             if len(_WORD.findall(text)) < 2:
                 continue
             yield _Entry("%s:%d" % (rel, n), text, scope, store.Scope(), (), (), rel, line_hash(line))
+
+
+def _file_scope(rel: str, lines: List[str]) -> store.Scope:
+    """Where an instruction file applies: its folder (a nested CLAUDE.md, or the folder
+    holding a nested .claude/), narrowed by a rules file's frontmatter ``paths:``."""
+    if rel.startswith(".claude/"):
+        base = ""
+    elif "/.claude/" in rel:
+        base = rel.split("/.claude/", 1)[0]
+    else:
+        base = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    prefix = base + "/" if base else ""
+    paths = [prefix + p for p in _front_paths(lines)]
+    if paths:
+        return store.Scope(False, tuple(paths))
+    return store.Scope(False, (prefix + "**",)) if base else store.Scope(True)
+
+
+def _front_paths(lines: List[str]) -> List[str]:
+    if not lines or lines[0].strip() != "---":
+        return []
+    out = []  # type: List[str]
+    in_paths = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = _FRONT_PATHS.match(line)
+        if m:
+            in_paths = True
+            inline = m.group(1).strip().strip("[]")
+            out.extend(x.strip().strip("\"'") for x in inline.split(",") if x.strip().strip("\"'"))
+            continue
+        if in_paths and line.lstrip().startswith("- "):
+            item = line.lstrip()[2:].strip().strip("\"'")
+            if item:
+                out.append(item)
+        elif line.strip() and not line.startswith((" ", "\t")):
+            in_paths = False
+    return [p for p in out if normalize_rel(p.rstrip("/") or "x") is not None]
 
 
 def _memory_entries(root: Path) -> Iterator[_Entry]:

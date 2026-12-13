@@ -230,3 +230,22 @@ class InstructionFileTests(SimilarCase):
         self.assertEqual(self.sources("never run tests before commit", ignore=["CLAUDE.md:3 #" + h]), [])
         self.assertEqual(self.sources("never run tests before commit", ignore=["CLAUDE.md:3 #00000000"]),
                          ["CLAUDE.md:5"])
+
+
+class ReviewRegressionTests(SimilarCase):
+    def test_rules_frontmatter_paths_scope_the_file(self) -> None:
+        self.write(".claude/rules/api.md", '---\npaths:\n  - "api/**"\n---\n- Use npm for installs here\n')
+        found = similar.find(self.project, "Use pnpm for installs here", Scope(False, ("web/**",)))
+        self.assertIn("different scope", found[0].labels)
+
+    def test_nested_dot_claude_folder_scopes_its_parent(self) -> None:
+        self.write("pkg/.claude/CLAUDE.md", "- Use npm for installs here\n")
+        found = similar.find(self.project, "Use pnpm for installs here", Scope(False, ("pkg/src/**",)))
+        self.assertEqual(found[0].source, "pkg/.claude/CLAUDE.md:1")
+        self.assertIn("same scope", found[0].labels)
+
+    def test_normalize_rel(self) -> None:
+        self.assertEqual(similar.normalize_rel("./CLAUDE.md"), "CLAUDE.md")
+        self.assertEqual(similar.normalize_rel("a//b/CLAUDE.md"), "a/b/CLAUDE.md")
+        for bad in ("../CLAUDE.md", "a/../../CLAUDE.md", "/etc/CLAUDE.md", "~/CLAUDE.md", "", "a/\x00"):
+            self.assertIsNone(similar.normalize_rel(bad))
