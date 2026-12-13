@@ -1,0 +1,415 @@
+"""T07: delivery at the right moment: global rules at start, rules by keyword, path and
+command, pauses for unseen breaking actions, last-edit tracking and the resume queue."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+
+from support import SOLUTION, ProjectCase, fixture, run_hook
+
+from nsit import env
+
+SESSION = "00000000-0000-4000-8000-000000000001"
+OTHER = "00000000-0000-4000-8000-000000000002"
+AGENT = "a0000000000000001"
+
+
+def load_dispatch():
+    spec = importlib.util.spec_from_file_location("nsit_dispatch_t07", str(SOLUTION / "hooks" / "dispatch.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dispatch = load_dispatch()
+
+
+def block(rid: str, title: str, why: str = "", scope: str = "", forbid: str = "", requires: str = "",
+          source: str = "", enforce: str = "") -> str:
+    lines = ["## %s: %s" % (rid, title)]
+    for key, value in (("why", why), ("scope", scope), ("forbid", forbid), ("requires", requires),
+                       ("enforce", enforce), ("source", source)):
+        if value:
+            lines.append("- %s: %s" % (key, value))
+    return "\n".join(lines) + "\n"
+
+
+PNPM = block("R-3f2a9c", "Use pnpm, not npm", why="npm writes a second lockfile",
+             scope="commands `npm *`", forbid="commands `npm *`")
+API = block("R-a91b00", "Keep the API handlers thin", why="business logic lives in services/",
+            scope="paths `api/**`")
+LINT = block("R-0b1c2d", "Run `make lint` before committing", why="CI rejects unlinted code",
+             scope="commands `git commit *`", requires="`make lint`")
+
+
+class DeliverCase(ProjectCase):
+    session = SESSION
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mem = self.project / ".claude" / "project-memory"
+        self.mem.mkdir(parents=True)
+
+    def rules(self, permanent: str = "", temporary: str = "") -> None:
+        if permanent:
+            (self.mem / "permanent.md").write_text("# Permanent rules\n\n" + permanent, encoding="utf-8")
+        if temporary:
+            (self.mem / "temporary.md").write_text("# Temporary rules\n\n" + temporary, encoding="utf-8")
+
+    def raw(self, name: str, fixture_name: str, **changes) -> str:
+        data = fixture(fixture_name)
+        data["cwd"] = str(self.project)
+        data["session_id"] = self.session
+        data.update(changes)
+        return dispatch.handle(name, json.dumps(data).encode("utf-8"))
+
+    def out(self, name: str, fixture_name: str, **changes) -> dict:
+        text = self.raw(name, fixture_name, **changes)
+        return json.loads(text) if text else {}
+
+    def context(self, out: dict) -> str:
+        return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def decision(self, out: dict) -> str:
+        return out.get("hookSpecificOutput", {}).get("permissionDecision", "")
+
+    def reason(self, out: dict) -> str:
+        return out.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+
+    # events
+    def start(self, source: str = "startup") -> dict:
+        name = {"startup": "session_start_startup.json", "resume": "session_start_resume.json",
+                "compact": "session_start_compact.json", "clear": "session_start_clear.json"}[source]
+        return self.out("SessionStart", name)
+
+    def prompt(self, text: str) -> dict:
+        return self.out("UserPromptSubmit", "user_prompt_submit.json", prompt=text)
+
+    def read(self, rel: str, **changes) -> dict:
+        return self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / rel)}, **changes)
+
+    def write(self, rel: str, **changes) -> dict:
+        return self.out("PreToolUse", "pre_tool_use_write.json",
+                        tool_input={"file_path": str(self.project / rel), "content": "x\n"}, **changes)
+
+    def bash(self, command: str, **changes) -> dict:
+        return self.out("PreToolUse", "pre_tool_use_bash.json", tool_input={"command": command}, **changes)
+
+    def ran(self, command: str, **changes) -> dict:
+        return self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": command}, **changes)
+
+    def failed(self, command: str, **changes) -> dict:
+        return self.out("PostToolUseFailure", "post_tool_use_failure_bash.json",
+                        tool_input={"command": command}, error="Exit code 1", **changes)
+
+    def edited(self, rel: str = "src/a.ts", **changes) -> dict:
+        return self.out("PostToolUse", "post_tool_use_edit.json",
+                        tool_input={"file_path": str(self.project / rel), "old_string": "a", "new_string": "b"},
+                        **changes)
+
+
+# ---------------------------------------------------------------- where rules arrive
+
+class WhereRulesArrive(DeliverCase):
+    def test_path_rule_arrives_on_read_only_for_its_paths(self) -> None:
+        self.rules(API)
+        self.assertNotIn("R-a91b00", self.context(self.start()))
+        self.assertEqual(self.read("web/y.ts"), {})
+        out = self.read("api/x.ts")
+        self.assertIn("R-a91b00", self.context(out))
+        self.assertIn("Keep the API handlers thin", self.context(out))
+        self.assertIn("business logic lives in services/", self.context(out))
+        self.assertEqual(self.decision(out), "")
+        self.assertEqual(self.read("api/z.ts"), {}, "shown once per session")
+
+    def test_new_file_under_api_gets_the_rule_with_the_result(self) -> None:
+        self.rules(API)
+        out = self.write("api/new.ts")
+        self.assertEqual(self.decision(out), "")
+        self.assertIn("R-a91b00", self.context(out))
+
+    def test_keyword_rule_only_on_matching_prompts(self) -> None:
+        self.rules(block("R-c0ffee", "Pin dependency versions", why="reproducible builds",
+                         scope="keywords dependency, upgrade"))
+        self.assertEqual(self.prompt("Please fix the login page"), {})
+        self.assertEqual(self.prompt("Pin it in a dependencyfile"), {}, "whole words only")
+        out = self.prompt("Can you add a new Dependency for dates?")
+        self.assertIn("R-c0ffee", self.context(out))
+        self.assertEqual(self.prompt("another dependency please"), {})
+
+    def test_paths_restrict_keyword_and_command_matches(self) -> None:
+        self.rules(block("R-a00001", "Validate api input with zod", why="one validator",
+                         scope="paths `api/**`; keywords validation; commands `npm *`"))
+        (self.project / "web").mkdir()
+        (self.project / "api").mkdir()
+        self.assertEqual(self.prompt("improve the validation messages"), {})
+        self.assertEqual(self.bash("npm install"), {})
+        self.assertEqual(self.bash("cd web && npm install"), {})
+        self.assertEqual(self.bash("npm install", cwd=str(self.project / "web")), {})
+        out = self.bash("cd api && npm install")
+        self.assertIn("R-a00001", self.context(out))
+        self.assertEqual(self.decision(out), "")
+
+    def test_keyword_with_path_named_in_prompt(self) -> None:
+        self.rules(block("R-a00001", "Validate api input with zod", why="one validator",
+                         scope="paths `api/**`; keywords validation"))
+        self.assertIn("R-a00001", self.context(self.prompt("add validation to `api/users.ts`, please")))
+
+    def test_path_rule_reaches_bash_by_folder_or_argument(self) -> None:
+        self.rules(API)
+        self.assertEqual(self.bash("ls web"), {})
+        self.assertIn("R-a91b00", self.context(self.bash("cat api/x.ts")))
+
+    def test_hook_says_nothing_without_rules(self) -> None:
+        self.assertEqual(self.raw("SessionStart", "session_start_startup.json"), "")
+        self.assertEqual(self.raw("UserPromptSubmit", "user_prompt_submit.json", prompt="hello"), "")
+        self.assertEqual(self.raw("PreToolUse", "pre_tool_use_bash.json", tool_input={"command": "npm i"}), "")
+
+    def test_instruction_records_are_not_injected(self) -> None:
+        self.rules(block("R-5c0e00", "Enforces CLAUDE.md:3", source="CLAUDE.md:3 #abcdef12",
+                         scope="commands `npm *`"))
+        self.assertNotIn("R-5c0e00", self.context(self.start()))
+        self.assertEqual(self.bash("npm test"), {})
+
+
+# ---------------------------------------------------------------- SessionStart
+
+class SessionStart(DeliverCase):
+    def test_global_rules_temporary_first_with_status(self) -> None:
+        self.rules(block("R-000001", "Write commit messages in English", why="shared repo"),
+                   block("R-000002", "Leave the checkout page alone", why="redesign in flight",
+                         scope="global") + "- until: merged `redesign` -> `main`\n")
+        ctx = self.context(self.start())
+        self.assertIn("2 rules", ctx)
+        self.assertIn("nsit list", ctx)
+        self.assertLess(ctx.index("R-000002"), ctx.index("R-000001"))
+        self.assertIn("redesign in flight", ctx)
+
+    def test_pending_notices_reach_claude_and_user(self) -> None:
+        self.rules(PNPM + "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> other\n")
+        out = self.start()
+        self.assertIn("conflict markers", out.get("systemMessage", ""))
+        self.assertIn("conflict markers", self.context(out))
+
+    def test_fifty_global_rules_fit(self) -> None:
+        many = "".join(block("R-%06x" % k, "Global rule number %d with a fairly long title to fill space" % k,
+                             why="because reason %d matters for the whole project and is long" % k)
+                       for k in range(50))
+        self.rules(many)
+        out = self.start()
+        ctx = self.context(out)
+        self.assertLessEqual(len(ctx), 8000)
+        self.assertIn("more", ctx)
+        self.assertIn("nsit list", ctx)
+        resumed = self.start("resume")
+        self.assertLessEqual(len(self.context(resumed)), 8000)
+        first = self.prompt("hello")
+        self.assertLessEqual(len(self.context(first)), 4000)
+        self.assertIn("nsit list", self.context(first))
+
+    def test_global_rules_return_after_compact(self) -> None:
+        self.rules(block("R-000001", "Write commit messages in English", why="shared repo"))
+        self.assertIn("R-000001", self.context(self.start()))
+        self.assertIn("R-000001", self.context(self.start("compact")))
+
+    def test_resume_queues_for_the_first_prompt_only(self) -> None:
+        self.rules(block("R-000001", "Write commit messages in English", why="shared repo"))
+        self.start()
+        self.assertIn("R-000001", self.context(self.start("resume")))
+        self.assertIn("R-000001", self.context(self.prompt("hello")))
+        self.assertNotIn("R-000001", self.context(self.prompt("hello again")))
+
+
+# ---------------------------------------------------------------- pauses
+
+class Pauses(DeliverCase):
+    def test_npm_install_pauses_once(self) -> None:
+        self.rules(PNPM)
+        out = self.bash("npm install")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("R-3f2a9c", self.reason(out))
+        self.assertIn("Use pnpm, not npm", self.reason(out))
+        self.assertIn("npm *", self.reason(out))
+        self.assertEqual(self.bash("npm install"), {})
+
+    def test_shown_rule_never_pauses(self) -> None:
+        self.rules(block("R-3f2a9c", "Use pnpm, not npm", scope="keywords install", forbid="commands `npm *`"))
+        self.assertIn("R-3f2a9c", self.context(self.prompt("install the deps")))
+        self.assertEqual(self.decision(self.bash("npm install")), "")
+
+    def test_global_rule_shown_at_start_does_not_pause(self) -> None:
+        self.rules(block("R-3f2a9c", "Use pnpm, not npm", forbid="commands `npm *`"))
+        self.start()
+        self.assertEqual(self.bash("npm install"), {})
+
+    def test_reason_lists_every_rule_and_what_satisfies_it(self) -> None:
+        self.rules(PNPM + "\n" + block("R-1d2e3f", "Don't install packages without asking", why="licences",
+                                       scope="commands `npm install*`", forbid="commands `npm install*`"))
+        reason = self.reason(self.bash("cd web && npm install"))
+        self.assertIn("R-3f2a9c", reason)
+        self.assertIn("R-1d2e3f", reason)
+
+    def test_no_pause_on_read_scope_only_or_unparsed(self) -> None:
+        self.rules(PNPM + "\n" + block("R-b1b1b1", "Never touch generated files", forbid="paths `gen/**`",
+                                       scope="paths `gen/**`") + "\n" + API)
+        self.assertEqual(self.decision(self.read("gen/x.ts")), "")
+        self.assertEqual(self.decision(self.write("api/x.ts")), "")
+        self.assertEqual(self.bash("npm install 'oops"), {})
+
+    def test_edit_of_forbidden_path_pauses(self) -> None:
+        self.rules(block("R-b1b1b1", "Never touch generated files", why="they are rebuilt",
+                         forbid="paths `gen/**`", scope="paths `gen/**`"))
+        out = self.write("gen/x.ts")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("gen/**", self.reason(out))
+        self.assertEqual(self.write("gen/x.ts"), {})
+
+    def test_paths_restrict_breaking_actions(self) -> None:
+        self.rules(block("R-a00002", "No npm in api", scope="paths `api/**`", forbid="commands `npm *`"))
+        (self.project / "api").mkdir()
+        self.assertEqual(self.decision(self.bash("npm install")), "")
+        self.assertEqual(self.decision(self.bash("cd api && npm install")), "deny")
+
+    def test_written_rules_cited_not_quoted(self) -> None:
+        self.rules(block("R-5c0e00", "Enforces CLAUDE.md:3", source="CLAUDE.md:3 #abcdef12",
+                         scope="commands `npm *`", forbid="commands `npm install*`"))
+        out = self.bash("npm install")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("CLAUDE.md:3", self.reason(out))
+        self.assertNotIn("#abcdef12", self.reason(out))
+
+    def test_subagent_gets_its_own_pause(self) -> None:
+        self.rules(PNPM)
+        self.assertEqual(self.decision(self.bash("npm install")), "deny")
+        self.assertEqual(self.bash("npm install"), {})
+        sub = self.bash("npm install", agent_id=AGENT, agent_type="general-purpose")
+        self.assertEqual(self.decision(sub), "deny")
+        self.assertEqual(self.bash("npm install", agent_id=AGENT, agent_type="general-purpose"), {})
+
+    def test_parallel_sessions_keep_their_own_record(self) -> None:
+        self.rules(PNPM + "\n" + LINT)
+        self.assertEqual(self.decision(self.bash("npm install")), "deny")
+        self.edited()
+        self.session = OTHER
+        self.assertEqual(self.decision(self.bash("npm install")), "deny")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "", "no edit in this session")
+        self.session = SESSION
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_odd_payloads_do_not_crash(self) -> None:
+        self.rules(PNPM + "\n" + API)
+        for tool_input in (None, "npm i", {"command": 3}, {"file_path": None}, {"command": "\udcff npm i"}):
+            self.raw("PreToolUse", "pre_tool_use_bash.json", tool_input=tool_input)
+            self.raw("PreToolUse", "pre_tool_use_read.json", tool_input=tool_input)
+            self.raw("PostToolUse", "post_tool_use_bash.json", tool_input=tool_input)
+        done = run_hook("PreToolUse", b"\xff\xfe{")
+        self.assertEqual((done.returncode, done.stdout), (0, b""))
+        self.raw("UserPromptSubmit", "user_prompt_submit.json", prompt=None)
+        self.raw("PreToolUse", "pre_tool_use_bash.json", session_id="../../x", tool_input={"command": "npm i"})
+
+
+# ---------------------------------------------------------------- last edit and required commands
+
+class LintBeforeCommit(DeliverCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.rules(LINT)
+
+    def paused(self, command: str = "git commit -m x") -> bool:
+        return self.decision(self.bash(command)) == "deny"
+
+    def test_no_edit_and_nothing_staged_no_pause(self) -> None:
+        self.start()
+        self.assertFalse(self.paused())
+
+    def test_lint_after_last_edit_no_pause(self) -> None:
+        self.edited()
+        self.ran("make lint")
+        self.assertFalse(self.paused())
+
+    def test_edit_after_lint_pauses(self) -> None:
+        self.ran("make lint")
+        self.edited()
+        self.assertTrue(self.paused())
+
+    def test_lint_earlier_in_and_chain(self) -> None:
+        self.edited()
+        self.assertFalse(self.paused("make lint && git commit -m x"))
+
+    def test_lint_in_if_condition(self) -> None:
+        self.edited()
+        self.assertFalse(self.paused("if make lint; then git commit -m x; fi"))
+
+    def test_lint_before_semicolon_pauses(self) -> None:
+        self.edited()
+        self.assertTrue(self.paused("make lint; git commit -m x"))
+
+    def test_lint_and_chain_proves_lint_after_success(self) -> None:
+        self.edited()
+        self.ran("make lint && echo ok")
+        self.assertFalse(self.paused())
+
+    def test_lint_before_semicolon_proves_nothing(self) -> None:
+        self.edited()
+        self.ran("make lint; echo ok")
+        self.assertTrue(self.paused())
+
+    def test_failed_lint_proves_nothing(self) -> None:
+        self.edited()
+        self.failed("make lint")
+        self.assertTrue(self.paused())
+
+    def test_git_add_counts_as_edit(self) -> None:
+        self.ran("make lint")
+        self.ran("git add src/a.ts")
+        self.assertTrue(self.paused())
+
+    def test_git_add_in_the_same_command_after_lint(self) -> None:
+        self.assertTrue(self.paused("make lint && git add . && git commit -m x"))
+
+    def test_git_add_in_the_same_command_before_lint(self) -> None:
+        self.ran("make lint")
+        self.edited()
+        self.assertFalse(self.paused("git add . && make lint && git commit -m y"))
+
+    def test_staged_before_session_counts_as_edit(self) -> None:
+        self.init_repo()
+        (self.project / "b.txt").write_text("b\n", encoding="utf-8")
+        self.git("add", "b.txt")
+        self.start()
+        self.assertTrue(self.paused())
+
+    def test_repo_with_nothing_staged(self) -> None:
+        self.init_repo()
+        self.start()
+        self.assertFalse(self.paused())
+
+    def test_lint_after_staged_changes(self) -> None:
+        self.init_repo()
+        (self.project / "b.txt").write_text("b\n", encoding="utf-8")
+        self.git("add", "b.txt")
+        self.start()
+        self.ran("make lint")
+        self.assertFalse(self.paused())
+
+    def test_pause_says_what_to_run(self) -> None:
+        self.edited()
+        reason = self.reason(self.bash("git commit -m x"))
+        self.assertIn("make lint", reason)
+        self.assertIn("R-0b1c2d", reason)
+
+    def test_state_holds_no_text(self) -> None:
+        self.edited()
+        self.ran("make lint")
+        self.bash("git commit -m 'a message nobody should keep'")
+        data = (self.mem / ".state" / ("session-%s.json" % SESSION)).read_text(encoding="utf-8")
+        self.assertNotIn("message", data)
+        self.assertNotIn("CI rejects", data)
+        self.assertIsInstance(env.read_state(self.project, SESSION).get("deliver"), dict)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

@@ -33,8 +33,8 @@ ROUTES = {
     "SessionStart": ("on_session_start", ("expiry", "stale", "enforce", "sweep", "deliver")),
     "UserPromptSubmit": ("on_prompt", ("deliver", "capture")),
     "PreToolUse": ("on_pre_tool", ("enforce", "deliver")),
-    "PostToolUse": ("on_post_tool", ("capture", "enforce", "expiry")),
-    "PostToolUseFailure": ("on_failure", ("capture",)),
+    "PostToolUse": ("on_post_tool", ("capture", "deliver", "enforce", "expiry")),
+    "PostToolUseFailure": ("on_failure", ("capture", "deliver")),
     "Stop": ("on_stop", ("sweep", "capture")),
     "SessionEnd": ("on_session_end", ("expiry", "deliver")),
 }
