@@ -24,10 +24,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any, FrozenSet, List, Optional, Pattern, Set, Tuple, Union
 
-Part = namedtuple("Part", "words joiner folder needs")
+Part = namedtuple("Part", "words joiner folder needs redirects", defaults=((),))
 Part.__doc__ = ("words: unquoted words, the executable's file name first; joiner: &&, ||, ;, | "
                 "or None; folder: working folder after any cd (None when unknown); needs: "
-                "indices of earlier parts that succeeded whenever this one runs")
+                "indices of earlier parts that succeeded whenever this one runs; redirects: (operator, "
+                "target) pairs in order, heredoc delimiters included")
 
 MAX_DEPTH = 3
 MAX_COMMAND = 1024 * 1024
@@ -184,8 +185,8 @@ def pattern_error(kind: str, pattern: str) -> Optional[str]:
         if all(set(s) <= {"*", "?", "."} for s in segs):
             return "a path pattern must name a fixed folder or file, not match every file"
         return None
-    if any(op in pattern for op in (";", "|", "&", "`", "$(", "(", ")")):
-        return "a command pattern must be one command, without ; | & ( ) or substitutions"
+    if any(op in pattern for op in (";", "|", "&", "`", "$(", "(", ")", "<", ">")):
+        return "a command pattern must be one command, without ; | & ( ) < > or substitutions"
     if any(q in pattern for q in "'\"\\"):
         return "a command pattern is matched against unquoted words: leave out quotes and backslashes"
     if any(w.startswith("#") for w in pattern.split()):
@@ -624,12 +625,6 @@ def _group_may_start(toks: List[List[Any]]) -> bool:
     return all(t[1] == "w" and t[2] == len(t[0]) and t[0] in _GROUP_LEAD for t in toks)
 
 
-def _skip_redirects(toks: List[List[Any]], i: int) -> int:
-    while i < len(toks) and toks[i][1] == "r":
-        i += 2 if i + 1 < len(toks) and toks[i + 1][1] == "t" else 1
-    return i
-
-
 def _after_wrapper(name: str, toks: List[List[Any]], i: int,
                    split: bool) -> Optional[Tuple[List[List[Any]], int]]:
     """Tokens and index where the command after wrapper ``name`` starts; None if the
@@ -668,18 +663,24 @@ def _split_string(value: str) -> List[List[Any]]:
     seq = _Parser(value).parse(MAX_DEPTH)  # no substitutions
     if len(seq) != 1 or not isinstance(seq[0][1], _Cmd):
         raise _Fail
-    return seq[0][1].tokens
+    return [[t[0], "w", t[2]] for t in seq[0][1].tokens]  # env passes > on as a word
 
 
-def _words(tokens: List[List[Any]]) -> List[str]:
-    """Words of one command, without assignments, wrappers or leading redirects."""
-    toks, i, split = tokens, _skip_redirects(tokens, 0), True
+def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], ...]]:
+    """Words of one command, without assignments, wrappers or redirects; and its redirects."""
+    toks, redirects = [], []  # type: List[List[Any]], List[Tuple[str, str]]
+    for k, t in enumerate(tokens):
+        if t[1] == "r":
+            redirects.append((t[0], tokens[k + 1][0]))  # the parser always gives a target
+        elif t[1] == "w":
+            toks.append(t)
+    i, split = 0, True
     while i < len(toks):
         text, kind, qpos = toks[i]
-        if kind == "w" and _is_assignment(text, qpos):
-            i = _skip_redirects(toks, i + 1)
+        if _is_assignment(text, qpos):
+            i += 1
             continue
-        if kind == "w" and qpos == len(text) and text in KEYWORDS:
+        if qpos == len(text) and text in KEYWORDS:
             i += 1
             continue
         name = _basename(text)
@@ -687,13 +688,13 @@ def _words(tokens: List[List[Any]]) -> List[str]:
             after = _after_wrapper(name, toks, i + 1, split)
             if after is not None:
                 split = split and after[0] is toks
-                toks, i = after[0], _skip_redirects(after[0], after[1])
+                toks, i = after
                 continue
         break
     words = [t[0] for t in toks[i:]]
     if words:
         words[0] = _basename(words[0])
-    return words
+    return words, tuple(redirects)
 
 
 def _inline_script(words: List[str]) -> Optional[str]:
@@ -791,9 +792,9 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
                 folder = None if joiner == "||" else after
             fail_here = None if moved else here
         else:
-            words = _words(item.tokens)
+            words, redirects = _words(item.tokens)
             own = needs | {len(out)}
-            out.append(Part(words, joiner, here, tuple(sorted(needs))))
+            out.append(Part(words, joiner, here, tuple(sorted(needs)), redirects))
             later.extend((sub, d, here, needs) for sub, d in item.subs)
             script = _inline_script(words)
             if script is not None:

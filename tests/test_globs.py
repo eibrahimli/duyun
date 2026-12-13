@@ -229,15 +229,31 @@ class CommandParts(unittest.TestCase):
         parts = self.parts('a && echo "$(b)"')
         self.assertEqual([(p.words[0], p.joiner) for p in parts], [("a", None), ("echo", "&&"), ("b", None)])
 
-    def test_words_are_unquoted_and_redirects_kept(self) -> None:
-        self.assertEqual(self.parts("npm test > out.log 2>&1")[0].words,
-                         ["npm", "test", ">", "out.log", "2>&", "1"])
-        self.assertEqual(self.parts("cat >> 'a b' < in")[0].words, ["cat", ">>", "a b", "<", "in"])
+    def test_words_are_unquoted_and_redirects_kept_apart(self) -> None:
+        def wr(cmd: str) -> tuple:
+            p = self.parts(cmd)[0]
+            return p.words, p.redirects
+        self.assertEqual(wr("npm test > out.log 2>&1"),
+                         (["npm", "test"], ((">", "out.log"), ("2>&", "1"))))
+        self.assertEqual(wr("cat >> 'a b' < in"), (["cat"], ((">>", "a b"), ("<", "in"))))
+        self.assertEqual(wr("npm >log install"), (["npm", "install"], ((">", "log"),)))
+        self.assertEqual(wr("> a A=1 npm 2>b i"), (["npm", "i"], ((">", "a"), ("2>", "b"))))
+        self.assertEqual(wr("echo '>' x"), (["echo", ">", "x"], ()))
+        self.assertEqual(wr("nsit add <<'EOF'\nbody\nEOF"), (["nsit", "add"], (("<<", "EOF"),)))
+        self.assertEqual(wr("cat <<< 'one word' x"), (["cat", "x"], (("<<<", "one word"),)))
         self.assertEqual(self.parts("echo 'a'\"b\"c\\ d \"\"")[0].words, ["echo", "abc d", ""])
         self.assertEqual(self.parts("echo a#b")[0].words, ["echo", "a#b"])
         self.assertEqual(self.parts("echo $'it\\'s'")[0].words, ["echo", "it's"])
-        self.assertEqual(self.parts("nsit add <<'EOF'\nbody\nEOF")[0].words, ["nsit", "add", "<<", "EOF"])
-        self.assertEqual(self.parts("cat <<< 'one word' x")[0].words, ["cat", "<<<", "one word", "x"])
+        self.assertEqual(Part(["x"], None, ".", ()).redirects, ())
+
+    def test_redirects_never_hide_or_fake_a_match(self) -> None:
+        for cmd in ("npm >log install", "npm install >/dev/null 2>&1", "npm 2>err install"):
+            self.assertTrue(matches("npm install", cmd), cmd)
+        self.assertTrue(matches("cat", "cat <<< 'npm install'"))
+        self.assertFalse(matches("npm install*", "cat <<< 'npm install'"))
+        self.assertEqual(self.parts("cd web > /dev/null && x")[1].folder, "web")
+        for p in ("npm install > log", "cat < in"):
+            self.assertIsNotNone(globs.pattern_error("command", p), p)
 
     def test_prefixes_are_stripped(self) -> None:
         for cmd in ("A=1 B='x y' npm i", "sudo npm i", "sudo -E -u root npm i", "env -i A=1 npm i",
@@ -259,7 +275,7 @@ class CommandParts(unittest.TestCase):
         self.assertEqual([p.words[0] for p in parts], ["cat", "next"])
         parts = self.parts("echo $(cat <<EOF\nnpm install\nEOF\n) && done_it")
         self.assertEqual([p.words[0] for p in parts], ["echo", "done_it", "cat"])
-        self.assertEqual(self.parts("cat <<EOF\nEOF")[0].words, ["cat", "<<", "EOF"])
+        self.assertEqual(self.parts("cat <<EOF\nEOF")[0][::4], (["cat"], (("<<", "EOF"),)))
 
     def test_arithmetic_and_parameters_do_not_break_parsing(self) -> None:
         self.assertEqual(self.parts("echo $((1 + (2)))")[0].words, ["echo", "$((1 + (2)))"])
