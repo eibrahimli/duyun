@@ -114,6 +114,12 @@ class CueTest(CaptureCase):
         "OK, and never commit .env files.",
     ]
     WEAK_ONLY = [
+        "That's all for now, thanks.",
+        "Let's leave it for now.",
+        "We don't have tests for that module yet.",
+        "You don't need to rerun the build.",
+        "The tests stop passing after the upgrade.",
+        "I used yarn instead of npm yesterday.",
         "Keep the feature flag on until the redesign is merged.",
         "Use UTC in logs because the servers span time zones.",
         "Fix the import because CI is red.",
@@ -130,6 +136,7 @@ class CueTest(CaptureCase):
         "I don't understand this error.",
         "I don't care which name you pick.",
         "Do not worry about formatting.",
+        "Don't forget to run the tests.",
     ]
 
     def test_strong_cues_arm_the_backstop(self) -> None:
@@ -334,6 +341,12 @@ NOT_FIXES = [
     ("npm test | tail -5", "pnpm test"),
     ("pytest tests/", "python3 -m pytest tests/"),  # an unclear argument is never compared
     ("login Summer2024", "login2 Summer2024"),
+    ("npm test", "pnpm test --filter=auth"),        # another executable with a narrowing flag
+    ("pytest", "python3 -m pytest -kauth"),
+    ("npm --prefix web test", "pnpm --dir web build"),  # a flag first: the job is unclear
+    ("yarn --cwd web test", "pnpm -C web lint"),
+    ("npm test", "echo $(pnpm test)"),           # inside $( ): the status is echo's
+    ("npm test", "ls \"$(pnpm test)\""),
 ]
 
 
@@ -469,6 +482,16 @@ class StopTest(CaptureCase):
         self.prompt("From now on use pnpm.")
         self.ok("nsit add <<'EOF'\ntitle: Use pnpm & pnpm-lock.yaml\nwhy: npm breaks it ! (twice)\nkeyword: install\nEOF")
         self.assertEqual(self.stop(), "")
+
+    def test_write_after_cd_to_an_unknown_folder_counts(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("cd \"$CLAUDE_PROJECT_DIR\" && nsit add <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.assertEqual(self.stop(), "")
+
+    def test_write_inside_substitution_does_not_count(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("echo $(nsit add <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF\n)")
+        self.assertIn("rule", self.stop_reason())
 
     def test_replace_by_id_counts_as_a_write(self) -> None:
         self.prompt("From now on use pnpm.")

@@ -29,14 +29,16 @@ _CUE = re.compile(
     r"\b(?:from now on|always|never|don'?t|do not|stop \w+ing|instead|we(?: have|'ve)? (?:decided|agreed)"
     r"|until|for now|because|no[,.!]?\s+use|that'?s wrong|that is wrong)\b", re.I)
 _STRONG = re.compile(
-    r"\b(?:from now on|stop \w+ing|instead|we(?: have|'ve)? (?:decided|agreed)|for now|no[,.!]?\s+use"
-    r"|that'?s wrong|that is wrong)\b", re.I)
-# always / never / don't as an instruction: first in the sentence, or after please, you or we
+    r"\b(?:from now on|we(?: have|'ve)? (?:decided|agreed)|no[,.!]?\s+use|that'?s wrong|that is wrong"
+    r"|use\b[^.?!]*\binstead)\b", re.I)
+# An instruction at the start of the sentence: always / never / don't / stop doing / for
+# now, or you / we (should, must) always / never.
 _ORDER = re.compile(
-    r"(?:(?:ok|okay|so|and|also|but|then|please)\b[,\s]*)*(?:(?:you|we)\s+(?:should\s+|must\s+)?|let'?s\s+)?"
-    r"(?:please\s+)?(?:always|never|don'?t|do not)\b", re.I)
-_IDIOM = re.compile(r"\b(?:never mind|(?:don'?t|do not) (?:worry|know|think|understand|care|see|remember))\b",
-                    re.I)
+    r"(?:(?:ok|okay|so|and|also|but|then)\b[,\s]*)*(?:please\s+)?"
+    r"(?:always|never|don'?t|do not|stop \w+ing|for now|let'?s (?:always|never)"
+    r"|(?:you|we)\s+(?:(?:should|must)\s+)?(?:always|never)|(?:you|we)\s+(?:should|must)\s+not)\b", re.I)
+_IDIOM = re.compile(
+    r"\b(?:never mind|(?:don'?t|do not) (?:worry|know|think|understand|care|see|remember|forget))\b", re.I)
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 _FENCE = re.compile(r"(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -119,10 +121,11 @@ def _shell_text(command: str) -> str:
     return command
 
 
-def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str], str]]]:
+def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str], Optional[str]]]]:
     """(words, folder) of the commands that do the job, or None when the command's exit
     status doesn't prove each one's: only commands joined by ``&&`` count, with no ``||``,
-    ``;``, pipe, background ``&``, ``!`` or if/while. cd, echo and the like are left out."""
+    ``;``, pipe, background ``&``, ``!``, if/while or ``$( )``. cd, echo and the like are
+    left out. The folder is None where a cd made it unknown."""
     from . import globs
     parts = globs.command_parts(command, cwd)
     shell = _shell_text(command)
@@ -130,8 +133,8 @@ def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str]
         return None
     out = []
     for p in parts:
-        if p.joiner not in (None, "&&") or p.folder is None:
-            return None
+        if p.joiner not in (None, "&&") or any(globs.SUBSTITUTED in w for w in p.words):
+            return None  # $( ) and <( ): the outer command's status isn't theirs
         words = list(p.words)
         if not words or words[0] in _SKIP:
             continue
@@ -161,19 +164,19 @@ def _job(words: Sequence[str]) -> Tuple[str, Optional[str], List[str]]:
             eff, args = args[0].rsplit("/", 1)[-1], args[1:]
     elif exe in _PMS and args[:1] in (["run"], ["run-script"]):
         args = args[1:]
-    if not args or args[0].startswith("-"):
-        job = ""  # type: Optional[str]
+    if not args or args[0].startswith("-"):  # no subcommand, or one hidden behind a flag's value
+        job = "" if all(a.startswith("-") for a in args) else None  # type: Optional[str]
     else:
         job = args[0] if _WORD.match(args[0]) else None
     return ("js" if eff in _PMS else eff), job, args
 
 
-def _keys(words: Sequence[str], folder: str) -> Dict[str, Any]:
+def _keys(words: Sequence[str], folder: Optional[str]) -> Dict[str, Any]:
     """What a later command is compared on: hashes of the job, executable and folder, and
     counts of the other arguments, never their text (one may be a password the secret
     check can't see). An unclear job gives nothing to compare."""
     family, job, args = _job(words)
-    if job is None:
+    if job is None or folder is None:
         return {}
     flags = sum(1 for a in args if a.startswith("-"))
     assigns = sum(1 for a in args if _ASSIGN.match(a))
@@ -182,20 +185,18 @@ def _keys(words: Sequence[str], folder: str) -> Dict[str, Any]:
             "flag_count": flags, "assign_count": assigns}
 
 
-def _matches(failed: Dict[str, Any], words: Sequence[str], folder: str) -> bool:
+def _matches(failed: Dict[str, Any], words: Sequence[str], folder: Optional[str]) -> bool:
     """A different command doing the same job in the same folder, without narrowing it:
     another executable or runner (npm -> pnpm, pytest -> python -m pytest), or the same one
-    with only a VAR=value argument added or changed (make build ENV=dev). Flag-only
-    changes, extra arguments and info commands never count."""
+    with only a VAR=value argument added or removed (make build ENV=dev). Flag-only
+    changes, extra arguments and flags, and info commands never count."""
     keys = _keys(words, folder)
     if not keys or "job_hash" not in failed or any(a in _INFO for a in _job(words)[2]):
         return False
-    same = ("job_hash", "folder_hash", "word_count")
+    same = ("job_hash", "folder_hash", "word_count", "flag_count")
     if any(keys[k] != failed.get(k) for k in same):
         return False
-    if keys["exe_hash"] != failed.get("exe_hash"):
-        return True
-    return keys["flag_count"] == failed.get("flag_count") and keys["assign_count"] != failed.get("assign_count")
+    return keys["exe_hash"] != failed.get("exe_hash") or keys["assign_count"] != failed.get("assign_count")
 
 
 def _record(command: str, error: str, cwd: Optional[str],
