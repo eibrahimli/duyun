@@ -341,6 +341,8 @@ NOT_FIXES = [
     ("npm test | tail -5", "pnpm test"),
     ("pytest tests/", "python3 -m pytest tests/"),  # an unclear argument is never compared
     ("login Summer2024", "login2 Summer2024"),
+    ("npm test login", "pnpm test checkout"),      # other plain arguments: never compared
+    ("make build login", "make build checkout ENV=dev"),
     ("npm test", "pnpm test --filter=auth"),        # another executable with a narrowing flag
     ("pytest", "python3 -m pytest -kauth"),
     ("npm --prefix web test", "pnpm --dir web build"),  # a flag first: the job is unclear
@@ -509,6 +511,21 @@ class StopTest(CaptureCase):
         self.ok("nsit replace CLAUDE.md:3 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF", prompt_id=PROMPT_B)
         self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_B,
                    tool_input={"file_path": str(self.project / "CLAUDE.md"), "old_string": "a", "new_string": "b"})
+        self.assertEqual(self.stop(prompt_id=PROMPT_B), "")
+
+    def test_edit_of_another_instruction_file_does_not_count(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("nsit replace CLAUDE.md:3 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_A,
+                   tool_input={"file_path": str(self.project / "pkg" / "CLAUDE.md"), "old_string": "a",
+                               "new_string": "b"})
+        self.assertIn("rule", self.stop_reason())
+
+        self.prompt("From now on use pnpm.", prompt_id=PROMPT_B)
+        self.ok("nsit replace ./pkg/CLAUDE.md:3 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF", prompt_id=PROMPT_B)
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_B,
+                   tool_input={"file_path": str(self.project / "pkg" / "CLAUDE.md"), "old_string": "a",
+                               "new_string": "b"})
         self.assertEqual(self.stop(prompt_id=PROMPT_B), "")
 
     def test_instruction_edit_without_a_proposal_does_not_count(self) -> None:

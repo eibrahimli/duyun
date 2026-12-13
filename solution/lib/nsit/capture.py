@@ -173,16 +173,16 @@ def _job(words: Sequence[str]) -> Tuple[str, Optional[str], List[str]]:
 
 def _keys(words: Sequence[str], folder: Optional[str]) -> Dict[str, Any]:
     """What a later command is compared on: hashes of the job, executable and folder, and
-    counts of the other arguments, never their text (one may be a password the secret
-    check can't see). An unclear job gives nothing to compare."""
+    counts of flags and VAR=value arguments, never their text (one may be a password the
+    secret check can't see). An unclear job, or plain arguments after it, give nothing to
+    compare."""
     family, job, args = _job(words)
-    if job is None or folder is None:
-        return {}
     flags = sum(1 for a in args if a.startswith("-"))
     assigns = sum(1 for a in args if _ASSIGN.match(a))
+    if job is None or folder is None or len(args) - flags - assigns > (1 if job else 0):
+        return {}  # plain arguments after the job can't be compared without keeping them
     return {"job_hash": _hash("job", family, job), "exe_hash": _hash("exe", words[0]),
-            "folder_hash": _hash("folder", folder), "word_count": len(args) - flags - assigns,
-            "flag_count": flags, "assign_count": assigns}
+            "folder_hash": _hash("folder", folder), "flag_count": flags, "assign_count": assigns}
 
 
 def _matches(failed: Dict[str, Any], words: Sequence[str], folder: Optional[str]) -> bool:
@@ -193,7 +193,7 @@ def _matches(failed: Dict[str, Any], words: Sequence[str], folder: Optional[str]
     keys = _keys(words, folder)
     if not keys or "job_hash" not in failed or any(a in _INFO for a in _job(words)[2]):
         return False
-    same = ("job_hash", "folder_hash", "word_count", "flag_count")
+    same = ("job_hash", "folder_hash", "flag_count")
     if any(keys[k] != failed.get(k) for k in same):
         return False
     return keys["exe_hash"] != failed.get("exe_hash") or keys["assign_count"] != failed.get("assign_count")
@@ -351,8 +351,8 @@ def on_failure(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
 
 
 def _nsit(words: Sequence[str]) -> Optional[str]:
-    """"write" for an nsit command that records or ends a rule, "propose" for replace
-    FILE:LINE (it only prints an edit to an instruction file), else None."""
+    """"write" for an nsit command that records or ends a rule, the file's project path
+    for replace FILE:LINE (it only prints an edit to that instruction file), else None."""
     if len(words) < 2 or words[0] != "nsit":
         return None
     if words[1] in _WRITES:
@@ -368,17 +368,22 @@ def _nsit(words: Sequence[str]) -> Optional[str]:
             targets.append(w)
     if len(targets) != 1:
         return None
-    return "write" if _RULE_ID.match(targets[0]) else "propose"
+    if _RULE_ID.match(targets[0]):
+        return "write"
+    from . import similar
+    rel = similar.normalize_rel(targets[0].rsplit(":", 1)[0]) if ":" in targets[0] else None
+    return rel  # None when it isn't FILE:LINE
 
 
-def _edits_instruction(payload: Dict[str, Any], root: Path) -> bool:
+def _edited_hash(payload: Dict[str, Any], root: Path) -> Optional[str]:
+    """Hash of the instruction file an Edit, Write or NotebookEdit changed, else None."""
     from . import globs, similar
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
-        return False
+        return None
     path = tool_input.get("file_path") or tool_input.get("notebook_path")
     rel = globs.rel_path(root, path) if isinstance(path, str) and path else None
-    return rel is not None and similar.is_instruction(rel)
+    return _hash("path", rel) if rel is not None and similar.is_instruction(rel) else None
 
 
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
@@ -394,26 +399,30 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
         # a later success is the edit's doing, not another command's
         mine = any(isinstance(f, dict) and f.get("agent_hash") == agent for f in cap.get("failures") or [])
         # replace FILE:LINE counts as a write once the edit it proposed is made
-        made = bool(cap.get("proposed") and (cap.get("cue") or cap.get("fix")) and _edits_instruction(payload, root))
+        made = bool(cap.get("proposed_hashes") and (cap.get("cue") or cap.get("fix"))
+                    and _edited_hash(payload, root) in cap["proposed_hashes"])
         if mine or made:
             def edited(c: Dict[str, Any]) -> None:
                 c["failures"] = [f for f in c.get("failures") or [] if f.get("agent_hash") != agent]
                 if made:
-                    c["cue"] = c["fix"] = c["proposed"] = False
+                    c["cue"] = c["fix"] = False
+                    c["proposed_hashes"] = []
             _save(root, session, prompt, edited)
         return None
     bash = _bash(payload)
     commands = _commands(*bash) if bash is not None else None
     if not commands:
         return None  # nothing ran for certain
-    kinds = {_nsit(words) for words, _ in commands}
-    if "write" in kinds or "propose" in kinds:
+    kinds = {_nsit(words) for words, _ in commands} - {None}
+    if kinds:
         if cap.get("cue") or cap.get("fix"):
             def wrote(c: Dict[str, Any]) -> None:
                 if "write" in kinds:
-                    c["cue"] = c["fix"] = c["proposed"] = False
-                else:
-                    c["proposed"] = True
+                    c["cue"] = c["fix"] = False
+                    c["proposed_hashes"] = []
+                else:  # proposed edits: they count once made
+                    c["proposed_hashes"] = list(c.get("proposed_hashes") or []) + [
+                        _hash("path", rel) for rel in sorted(kinds)]  # type: ignore[arg-type]
             _save(root, session, prompt, wrote)
         return None
     failures = [f for f in cap.get("failures") or [] if isinstance(f, dict) and f.get("agent_hash") == agent]
