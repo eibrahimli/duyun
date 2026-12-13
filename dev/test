@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# dev/test: run the unit tests on /usr/bin/python3 (the oldest we support) and on the newest python3 on PATH.
+# Extra arguments go to unittest, e.g. dev/test -k state
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+
+version() { "$1" -I -c 'import sys; print("%d %05d" % sys.version_info[:2])' 2>/dev/null; }
+
+# Newest python3 on PATH: python3 itself and every python3.N found.
+newest="" newest_v=""
+for name in python3 $(compgen -c python3. | grep -E '^python3\.[0-9]+$' | sort -u); do
+  path="$(command -v "$name" 2>/dev/null)" || continue
+  v="$(version "$path")" || continue
+  if [ -z "$newest_v" ] || [[ "$v" > "$newest_v" ]]; then newest="$path" newest_v="$v"; fi
+done
+
+pythons=()
+if [ -x /usr/bin/python3 ]; then pythons+=(/usr/bin/python3); else echo "dev/test: no /usr/bin/python3, skipping it" >&2; fi
+if [ -n "$newest" ] && [ "$(version "$newest")" != "$(version /usr/bin/python3 2>/dev/null || true)" ]; then pythons+=("$newest"); fi
+[ "${#pythons[@]}" -gt 0 ] || { echo "dev/test: no python3 found" >&2; exit 1; }
+
+status=0
+for py in "${pythons[@]}"; do
+  echo "== $py ($("$py" -I -c 'import platform; print(platform.python_version())'))"
+  "$py" -I -W error::ResourceWarning -m unittest discover -s tests -p 'test_*.py' "$@" || status=1
+done
+exit "$status"
