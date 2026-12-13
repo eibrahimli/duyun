@@ -275,6 +275,32 @@ def _update(root: Path, session: str, change: Callable[[Dict[str, Any]], Any]) -
     return box[0] if box else None
 
 
+def _stopped(root: Path) -> List[str]:
+    """IDs of interrupted writes that recovery stopped: store notices them on every load
+    until a hook has shown them once."""
+    from . import store
+    ids = env.read_state(root).get(store.STOPPED)
+    return [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else []
+
+
+def _clear_stopped(root: Path, ids: Sequence[str]) -> None:
+    from . import store
+    if not ids:
+        return
+
+    def fn(state: Dict[str, Any]) -> Dict[str, Any]:
+        left = [x for x in state.get(store.STOPPED) or [] if x not in ids]
+        if left:
+            state[store.STOPPED] = left
+        else:
+            state.pop(store.STOPPED, None)
+        return state
+    try:
+        env.update_state(root, fn)
+    except (env.Unsafe, ValueError, OSError, RuntimeError):
+        pass
+
+
 def _rules(root: Path) -> Tuple[List[Any], List[str]]:
     from . import store
     memory = store.load(root)
@@ -324,6 +350,7 @@ def _start_items(rules: Sequence[Any], notices: Sequence[str], keep: Optional[Se
 def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     session = _session(payload)
     source = payload.get("source")
+    stopped = _stopped(root)
     rules, notices = _rules(root)
     items, ids = _start_items(rules, notices, None, START_BUDGET)
     if session is not None:
@@ -346,6 +373,8 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
                 rec["resume_ids"] = list(ids)
                 rec["resume_pending"] = True
         _update(root, session, change)
+    if source != "resume":  # on resume the first prompt shows them again, then clears them
+        _clear_stopped(root, stopped)
     if not items:
         return None
     result = {"context": "\n\n".join(items)}  # type: Dict[str, Any]
@@ -361,6 +390,7 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     prompt = payload.get("prompt")
     prompt = prompt[:MAX_PROMPT] if isinstance(prompt, str) else ""
     text = prompt.lower()
+    stopped = _stopped(root)
     rules, notices = _rules(root)
     rec = env.read_state(root, session).get("deliver")
     rec = rec if isinstance(rec, dict) else {}
@@ -393,6 +423,8 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
         return items
 
     items = _update(root, session, change)
+    if pending and items is not None:
+        _clear_stopped(root, stopped)
     return {"context": "\n\n".join(items)} if items else None
 
 
