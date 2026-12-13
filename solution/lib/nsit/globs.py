@@ -273,7 +273,7 @@ class _Cmd:
 
 
 class _Group:
-    __slots__ = ("subshell", "body", "depth", "subs", "bg", "neg", "redirects")
+    __slots__ = ("subshell", "body", "depth", "subs", "bg", "neg", "redirects", "lead")
 
     def __init__(self, subshell: bool, body: List[Tuple[Optional[str], Any]], depth: int) -> None:
         self.subshell = subshell
@@ -283,6 +283,7 @@ class _Group:
         self.bg = False
         self.neg = False  # preceded by !
         self.redirects = ()  # type: Tuple[Tuple[str, str], ...]  # after the ) or }
+        self.lead = ()  # type: Tuple[str, ...]  # keywords before it: if, then, do, …
 
 
 class _Parser:
@@ -379,20 +380,20 @@ class _Parser:
             elif c == "(":
                 if not _group_may_start(toks) or group is not None or depth >= MAX_DEPTH:
                     raise _Fail
-                neg = _negated(toks)
+                neg, lead = _negated(toks), _lead(toks)
                 del toks[:]
                 self.i += 1
                 group = _Group(True, self.seq(depth + 1, ")"), depth + 1)
-                group.neg = neg
+                group.neg, group.lead = neg, lead
             elif (c == "{" and _group_may_start(toks) and group is None
                   and nxt in (" ", "\t", "\n")):
                 if depth >= MAX_DEPTH:
                     raise _Fail
-                neg = _negated(toks)
+                neg, lead = _negated(toks), _lead(toks)
                 del toks[:]
                 self.i += 1
                 group = _Group(False, self.seq(depth + 1, "}"), depth + 1)
-                group.neg = neg
+                group.neg, group.lead = neg, lead
             elif (c == "}" and end == "}" and not toks and group is None
                   and (nxt == "" or nxt in _BREAK)):
                 self.i += 1
@@ -739,6 +740,21 @@ def _cd(folder: Optional[str], args: List[str]) -> Optional[str]:
     return posixpath.normpath(posixpath.join(folder, t))
 
 
+def _lead(tokens: List[List[Any]]) -> Tuple[str, ...]:
+    """The unquoted keywords (if, then, do, …) a command starts with."""
+    out = []
+    for text, kind, qpos in tokens:
+        if kind != "w":
+            continue
+        if qpos != len(text) or text not in KEYWORDS:
+            break
+        out.append(text)
+    return tuple(out)
+
+
+_CLOSERS = frozenset({"fi", "done"})
+
+
 def _negated(tokens: List[List[Any]]) -> bool:
     """Whether the command starts with ``!``, so its success means it failed."""
     for text, kind, qpos in tokens:
@@ -760,15 +776,36 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
 
     A cd counts for what follows it, except inside a pipeline, a ( … ) subshell or a
     background (&) chain, where it lasts until that ends. A part after || runs where an
-    earlier command of the chain failed: that folder if they all agree, else None."""
+    earlier command of the chain failed: that folder if they all agree, else None.
+
+    The body of ``if a; then …`` (or ``elif``) and ``while a; do …`` runs only when the
+    condition ``a`` succeeded, so its parts need what ``a``'s success proves. ``else``,
+    ``fi`` and ``done`` go back to what the statement itself needed."""
     chain = ("&&", "||", "|")
     saved = folder
     start = ok = before = pipe_needs = base
+    frames = []  # type: List[List[Any]]  # [keyword, needs of the statement, base before it]
     pipe_join, pipe_here, pipe_neg = None, folder, False  # type: Optional[str], Optional[str], bool
     fails = set()  # type: Set[Optional[str]]  # where each earlier pipeline of the chain could fail
     for k, (joiner, item) in enumerate(seq):
         nxt = seq[k + 1][0] if k + 1 < len(seq) else None
         piped = joiner == "|" or nxt == "|"
+        if isinstance(item, _Group):
+            lead, closer = item.lead, False
+        else:
+            lead = _lead(item.tokens)
+            closer = (not lead and bool(item.tokens) and item.tokens[0][1] == "w"
+                      and item.tokens[0][0] in _CLOSERS and item.tokens[0][2] == len(item.tokens[0][0]))
+        opens = []  # type: List[str]
+        for word in lead:
+            if word in ("then", "do") and frames and frames[-1][0] in ("if", "while"):
+                base = ok
+            elif word in ("else", "elif") and frames and frames[-1][0] == "if":
+                base = frames[-1][1]
+            elif word in ("if", "while", "until"):
+                opens.append(word)
+        if closer and frames:
+            base = frames[-1][1]
         if joiner not in chain:
             start, fails = base, set()
             if item.bg:
@@ -783,6 +820,8 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
             else:
                 here = pipe_here = folder
             pipe_neg = item.neg if isinstance(item, _Group) else _negated(item.tokens)
+        for word in opens:
+            frames.append([word, needs, base])
         if isinstance(item, _Group):
             first = len(out)
             after, own = _flatten(item.body, item.depth, here, needs, out, later)
@@ -813,6 +852,8 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
             fails.add(pipe_here if piped else fail_here)
         if item.bg and nxt not in chain:
             folder, ok = saved, start  # a background chain returns at once, with status 0
+        if closer and frames:
+            base = frames.pop()[2]
     return folder, ok
 
 
@@ -822,18 +863,25 @@ def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
     Parts of the top-level chain come first, in order; commands nested in
     substitutions, ``bash -c`` or ``eval`` follow, with joiner None for the first of each.
     ``folder`` starts as ``cwd`` and follows ``cd`` (None once unknown)."""
+    found = succeeded(cmd, cwd)
+    return found[0] if found is not None else None
+
+
+def succeeded(cmd: str, cwd: Optional[str]) -> Optional[Tuple[List[Part], FrozenSet[int]]]:
+    """``command_parts``, and the indices of the parts that certainly succeeded when the
+    whole command exits 0 (T07: required commands done in a chain)."""
     if not isinstance(cmd, str) or len(cmd) > MAX_COMMAND:
         return None
     try:
         seq = _Parser(cmd).parse(0)
         out = []  # type: List[Part]
         later = []  # type: List[Tuple[Any, int, Optional[str], FrozenSet[int]]]
-        _flatten(seq, 0, cwd or None, frozenset(), out, later)
+        _, ok = _flatten(seq, 0, cwd or None, frozenset(), out, later)
         k = 0
         while k < len(later):
             sub, depth, folder, base = later[k]
             k += 1
             _flatten(sub, depth, folder, base, out, later)
-        return out
+        return out, ok
     except (_Fail, RecursionError):
         return None
