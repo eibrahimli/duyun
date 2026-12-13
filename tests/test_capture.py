@@ -1,0 +1,375 @@
+"""T06: the remember skill, cue nudges, failure signatures, confirmed fixes and the Stop backstop."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+from unittest import mock
+
+from support import SOLUTION, ProjectCase, fixture, run_hook
+
+from nsit import capture, env, secrets
+
+SESSION = "00000000-0000-4000-8000-000000000001"
+PROMPT_A = "00000000-0000-4000-8000-0000000000aa"
+PROMPT_B = "00000000-0000-4000-8000-0000000000bb"
+
+
+def load_dispatch():
+    spec = importlib.util.spec_from_file_location("nsit_dispatch_t06", str(SOLUTION / "hooks" / "dispatch.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dispatch = load_dispatch()
+
+
+def fake_secret() -> str:
+    return "sk-ant-" + "x" * 24
+
+
+class CaptureCase(ProjectCase):
+    """Drives the hooks in this process through dispatch.handle, as Claude Code would."""
+
+    def event(self, name: str, fixture_name: str, **changes) -> str:
+        data = fixture(fixture_name)
+        data["cwd"] = str(self.project)
+        data.update(changes)
+        return dispatch.handle(name, json.dumps(data).encode("utf-8"))
+
+    def prompt(self, text: str, prompt_id: str = PROMPT_A) -> str:
+        return self.event("UserPromptSubmit", "user_prompt_submit.json", prompt=text, prompt_id=prompt_id)
+
+    def bash_fail(self, command: str, code: int = 1, prompt_id: str = PROMPT_A, **changes) -> str:
+        return self.event("PostToolUseFailure", "post_tool_use_failure_bash.json", prompt_id=prompt_id,
+                          tool_input={"command": command}, error="Exit code %d\nsome output" % code, **changes)
+
+    def ok(self, command: str, prompt_id: str = PROMPT_A, **changes) -> str:
+        return self.event("PostToolUse", "post_tool_use_bash.json", prompt_id=prompt_id,
+                          tool_input={"command": command}, **changes)
+
+    def stop(self, active: bool = False, prompt_id: str = PROMPT_A) -> str:
+        return self.event("Stop", "stop.json", stop_hook_active=active, prompt_id=prompt_id)
+
+    def stop_reason(self) -> str:
+        out = self.stop()
+        if not out:
+            return ""
+        data = json.loads(out)
+        self.assertEqual(data["decision"], "block")
+        return data["reason"]
+
+    def session_bytes(self) -> bytes:
+        path = self.project / ".claude" / "project-memory" / ".state" / ("session-%s.json" % SESSION)
+        return path.read_bytes() if path.exists() else b""
+
+
+# ---------------------------------------------------------------- cues
+
+class CueTest(CaptureCase):
+    CUES = [
+        "From now on use pnpm, npm breaks the lockfile.",
+        "Always run make lint before you commit.",
+        "Never edit the generated files in dist/.",
+        "Don't touch the migrations folder.",
+        "Don’t use moment.js here.",
+        "do not add new dependencies",
+        "Stop adding console.log calls.",
+        "Use httpx instead of requests.",
+        "We decided to keep the API versioned under /v2.",
+        "We agreed on tabs for the Makefile.",
+        "Keep the feature flag on until the redesign is merged.",
+        "For now, skip the flaky e2e suite.",
+        "Use UTC in logs because the servers span time zones.",
+        "No, use the staging database.",
+        "That's wrong, the config lives in config/app.toml.",
+    ]
+    NEUTRAL = [
+        "Add a login page to the app.",
+        "Run the tests and fix any failures.",
+        "What does parse_config do?",
+        "Refactor utils.py into two modules.",
+        "Can you explain this stack trace?",
+        "Stop the dev server.",
+    ]
+
+    def test_cue_phrases_are_found(self) -> None:
+        for text in self.CUES:
+            with self.subTest(text=text):
+                self.assertTrue(capture.has_cue(text))
+
+    def test_neutral_prompts_have_no_cue(self) -> None:
+        for text in self.NEUTRAL:
+            with self.subTest(text=text):
+                self.assertFalse(capture.has_cue(text))
+
+    def test_fenced_code_is_ignored(self) -> None:
+        text = "Why does this fail?\n\n```python\n# never do this\nif x: always()\n```\n"
+        self.assertFalse(capture.has_cue(text))
+        self.assertFalse(capture.has_cue("Look:\n~~~\ndon't\n~~~"))
+        self.assertFalse(capture.has_cue("Unclosed fence:\n```\nnever ever"))
+
+    def test_long_pasted_block_is_ignored(self) -> None:
+        log = "\n".join("12:00:%02d WARN worker %d: never retried, don't panic" % (i, i) for i in range(20))
+        self.assertFalse(capture.has_cue("Here is the log:\n" + log + "\n\nWhat happened?"))
+        self.assertFalse(capture.has_cue("Trace:\n" + "    at never.js:%d\n" * 3))
+        self.assertFalse(capture.has_cue("x" * 500 + " always " + "y" * 500))
+
+    def test_cue_outside_a_paste_still_counts(self) -> None:
+        log = "\n".join("line %d" % i for i in range(20))
+        self.assertTrue(capture.has_cue("```\n" + log + "\n```\n\nFrom now on, run the linter first."))
+
+    def test_prompt_with_cue_gets_one_nudge(self) -> None:
+        out = json.loads(self.prompt("From now on always use pnpm. Never npm. Don't forget, because lockfiles."))
+        self.assertEqual(out, {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                      "additionalContext": capture.NUDGE}})
+        self.assertIn("never-say-it-twice:remember", capture.NUDGE)
+
+    def test_neutral_prompt_gets_nothing(self) -> None:
+        self.assertEqual(self.prompt("Add a login page to the app."), "")
+        self.assertEqual(self.session_bytes(), b"")
+
+    def test_hook_subprocess_exact_output(self) -> None:
+        data = fixture("user_prompt_submit.json")
+        data["cwd"] = str(self.project)
+        res = run_hook("UserPromptSubmit", json.dumps(data).encode("utf-8"))
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(res.stdout), {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": capture.NUDGE}})
+
+    def test_invalid_utf8_prompt_exits_quietly(self) -> None:
+        raw = b'{"hook_event_name": "UserPromptSubmit", "prompt": "\xff\xfe never", "session_id": "s1"}'
+        res = run_hook("UserPromptSubmit", raw)
+        self.assertEqual((res.returncode, res.stderr), (0, b""))
+
+
+# ---------------------------------------------------------------- failure signatures
+
+class SignatureTest(CaptureCase):
+    def sig(self, command: str, error: str = "Exit code 1\nboom"):
+        return capture.signature(command, error, str(self.project), self.project)
+
+    def test_executable_exit_code_and_plain_first_argument(self) -> None:
+        self.assertEqual(self.sig("npm test"), ("npm", 1, "test"))
+        self.assertEqual(self.sig("npm run test:unit -- --watch", "Exit code 3"), ("npm", 3, "run"))
+        self.assertEqual(self.sig("/usr/local/bin/make build ENV=dev", "Exit code 2"), ("make", 2, "build"))
+        self.assertEqual(self.sig("pytest tests/unit"), ("pytest", 1, None))
+        self.assertEqual(self.sig("ls -la"), ("ls", 1, None))
+
+    def test_cd_and_output_filters_are_skipped(self) -> None:
+        self.assertEqual(self.sig("cd frontend && npm test"), ("npm", 1, "test"))
+        self.assertEqual(self.sig("npm test 2>&1 | tail -20"), ("npm", 1, "test"))
+
+    def test_unclear_commands_give_no_signature(self) -> None:
+        self.assertIsNone(self.sig("npm install && npm test"))
+        self.assertIsNone(self.sig("echo 'unclosed"))
+        self.assertIsNone(self.sig("npm test", "Interrupted"))
+
+    def test_curl_with_credentials_leaves_only_curl(self) -> None:
+        url = "https://deploy:" + fake_secret() + "@api.example.invalid/v1/items"
+        self.assertEqual(self.sig("curl %s" % url, "Exit code 22"), ("curl", 22, None))
+        self.assertEqual(self.sig("curl -H 'Authorization: Bearer %s' %s" % (fake_secret(), url), "Exit code 6"),
+                         ("curl", 6, None))
+
+    def test_secret_first_argument_is_dropped(self) -> None:
+        self.assertEqual(self.sig("./deploy.sh %s" % fake_secret()), ("deploy.sh", 1, None))
+
+    def test_env_value_first_argument_is_dropped(self) -> None:
+        (self.project / ".env").write_text("DEPLOY_TOKEN=hunter2pass\n", encoding="utf-8")
+        self.assertEqual(self.sig("login hunter2pass"), ("login", 1, None))
+
+    def test_failed_check_gives_nothing(self) -> None:
+        failed = secrets.Verdict(secrets.FAILED, [secrets.FAILED_REASON])
+        with mock.patch.object(secrets, "check", return_value=failed):
+            self.assertIsNone(self.sig("npm test"))
+            self.assertEqual(self.bash_fail("npm test"), "")
+        self.assertNotIn(b"failures", self.session_bytes())
+
+    def test_check_that_raises_records_nothing(self) -> None:
+        with mock.patch.object(secrets, "check", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.bash_fail("npm test"), "")
+        self.assertNotIn(b"failures", self.session_bytes())
+
+    def test_state_holds_no_output_and_no_arguments(self) -> None:
+        url = "https://deploy:" + fake_secret() + "@api.example.invalid/v1/items"
+        self.assertEqual(self.bash_fail("curl -s %s" % url, code=22), "")
+        self.bash_fail("npm test --reporter=dot", code=1)
+        raw = self.session_bytes()
+        self.assertIn(b"failures", raw)
+        for word in (fake_secret(), "example.invalid", "deploy", "curl", "npm", "reporter", "some output"):
+            self.assertNotIn(word.encode(), raw)
+        state = env.read_state(self.project, SESSION)
+        self.assertEqual(len(state["capture"]["failures"]), 2)
+
+
+# ---------------------------------------------------------------- confirmed fixes
+
+FIXES = [
+    ("npm test", "pnpm test"),
+    ("npm test", "pnpm run test"),
+    ("make build", "make build ENV=dev"),
+    ("pytest", "python -m pytest"),
+    ("pytest tests/", "python3 -m pytest tests/"),
+    ("npm run lint", "cd web && yarn lint"),
+]
+NOT_FIXES = [
+    ("npm test", "npm --version"),
+    ("npm test", "npm install"),
+    ("npm test", "npm test"),
+    ("npm test", "pnpm test --help"),
+    ("npm test", "cargo test"),
+    ("pytest -x", "pytest -q"),
+]
+
+
+class FixTest(CaptureCase):
+    def test_pure_rule(self) -> None:
+        for failed, passed in FIXES:
+            with self.subTest(failed=failed, passed=passed):
+                self.assertTrue(capture.fixes(failed, passed, str(self.project)))
+        for failed, passed in NOT_FIXES:
+            with self.subTest(failed=failed, passed=passed):
+                self.assertFalse(capture.fixes(failed, passed, str(self.project)))
+
+    def test_confirmed_fix_makes_stop_ask_for_a_lesson(self) -> None:
+        for failed, passed in FIXES:
+            with self.subTest(failed=failed, passed=passed):
+                self.setUp_session()
+                self.bash_fail(failed)
+                self.assertEqual(self.ok(passed), "")
+                reason = self.stop_reason()
+                self.assertIn("advisory lesson", reason)
+
+    def setUp_session(self) -> None:
+        sd = self.project / ".claude" / "project-memory" / ".state"
+        for f in sd.glob("session-*.json") if sd.exists() else ():
+            f.unlink()
+
+    def test_not_a_fix(self) -> None:
+        for failed, passed in NOT_FIXES:
+            with self.subTest(failed=failed, passed=passed):
+                self.setUp_session()
+                self.bash_fail(failed)
+                self.ok(passed)
+                self.assertEqual(self.stop(), "")
+
+    def test_only_failing_teaches_nothing(self) -> None:
+        self.bash_fail("npm test")
+        self.bash_fail("npm test")
+        self.assertEqual(self.stop(), "")
+
+    def test_fix_in_a_later_prompt_does_not_count(self) -> None:
+        self.bash_fail("npm test", prompt_id=PROMPT_A)
+        self.ok("pnpm test", prompt_id=PROMPT_B)
+        self.assertEqual(self.stop(prompt_id=PROMPT_B), "")
+
+    def test_fix_by_another_agent_does_not_count(self) -> None:
+        self.bash_fail("npm test")
+        self.ok("pnpm test", agent_id="a0000000000000001", agent_type="general-purpose")
+        self.assertEqual(self.stop(), "")
+
+    def test_secret_command_failure_is_never_a_fix(self) -> None:
+        self.bash_fail("deploy %s" % fake_secret())
+        self.ok("deploy --token-file .token")
+        self.assertEqual(self.stop(), "")
+
+
+# ---------------------------------------------------------------- Stop backstop
+
+class StopTest(CaptureCase):
+    def test_cue_without_write_blocks_once(self) -> None:
+        self.prompt("From now on use pnpm, npm breaks the lockfile.")
+        reason = self.stop_reason()
+        self.assertTrue(reason.startswith("never-say-it-twice: "))
+        self.assertIn("remember skill", reason)
+        self.assertEqual(self.stop(active=True), "")
+        self.assertEqual(self.stop(), "")  # at most once per prompt, even without stop_hook_active
+
+    def test_reason_reads_as_plain_sentences(self) -> None:
+        self.prompt("Never use npm here.")
+        self.bash_fail("npm test")
+        self.ok("pnpm test")
+        reason = self.stop_reason()
+        self.assertNotIn("\n", reason)
+        self.assertNotIn("`", reason)
+        self.assertTrue(reason.endswith("."))
+        sentences = [s for s in re.split(r"(?<=\.) ", reason) if s]
+        self.assertLessEqual(len(sentences), 2)
+        self.assertIn("advisory lesson", reason)
+        self.assertIn("rule", reason)
+
+    def test_nsit_write_satisfies_the_backstop(self) -> None:
+        self.prompt("From now on use pnpm, npm breaks the lockfile.")
+        self.ok("nsit add <<'EOF'\ntitle: Use pnpm, not npm\nkeyword: install\nEOF")
+        self.assertEqual(self.stop(), "")
+
+    def test_nsit_read_does_not(self) -> None:
+        self.prompt("From now on use pnpm, npm breaks the lockfile.")
+        self.ok("nsit similar 'use pnpm'")
+        self.ok("nsit list")
+        self.assertIn("rule", self.stop_reason())
+
+    def test_write_before_the_fix_does_not_cover_it(self) -> None:
+        self.prompt("Never use npm here.")
+        self.ok("nsit add <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.bash_fail("npm test")
+        self.ok("pnpm test")
+        reason = self.stop_reason()
+        self.assertIn("advisory lesson", reason)
+        self.assertNotIn("sounds like", reason)
+
+    def test_write_after_the_fix_covers_both(self) -> None:
+        self.prompt("Never use npm here.")
+        self.bash_fail("npm test")
+        self.ok("pnpm test")
+        self.ok("nsit add <<'EOF'\ntitle: Use pnpm test\nenforce: advisory\nEOF")
+        self.assertEqual(self.stop(), "")
+
+    def test_new_prompt_starts_clean(self) -> None:
+        self.prompt("From now on use pnpm.", prompt_id=PROMPT_A)
+        self.prompt("Add a login page.", prompt_id=PROMPT_B)
+        self.assertEqual(self.stop(prompt_id=PROMPT_B), "")
+
+    def test_quiet_turn_passes(self) -> None:
+        self.prompt("Add a login page.")
+        self.ok("make lint")
+        self.assertEqual(self.stop(), "")
+
+    def test_stop_subprocess_exact_output(self) -> None:
+        self.prompt("From now on use pnpm, npm breaks the lockfile.")
+        data = fixture("stop.json")
+        data["cwd"] = str(self.project)
+        res = run_hook("Stop", json.dumps(data).encode("utf-8"))
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(res.stdout), {"decision": "block", "reason": capture.reason(True, False)})
+        res = run_hook("Stop", json.dumps(data).encode("utf-8"))
+        self.assertEqual((res.returncode, res.stdout), (0, b""))
+
+
+# ---------------------------------------------------------------- the skill
+
+class SkillTest(CaptureCase):
+    def frontmatter(self):
+        text = (SOLUTION / "skills" / "remember" / "SKILL.md").read_text(encoding="utf-8")
+        m = re.match(r"---\n(.*?)\n---\n(.*)\Z", text, re.S)
+        self.assertIsNotNone(m)
+        fields = dict(line.split(": ", 1) for line in m.group(1).splitlines())
+        return fields, m.group(2)
+
+    def test_description_starts_with_its_triggers(self) -> None:
+        fields, _ = self.frontmatter()
+        self.assertEqual(fields["name"], "remember")
+        self.assertTrue(fields["description"].startswith("Use when"))
+
+    def test_allowed_tools_are_only_the_safe_subcommands(self) -> None:
+        fields, _ = self.frontmatter()
+        tools = [t.strip() for t in fields["allowed-tools"].split(",")]
+        self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)"])
+
+    def test_body_covers_the_flow(self) -> None:
+        _, body = self.frontmatter()
+        for needed in ("nsit similar", "nsit add", "--distinct", "nsit replace", "key: value", "JSON",
+                       "enforce: advisory", "forbid_command", "until:", ".env"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, body)
