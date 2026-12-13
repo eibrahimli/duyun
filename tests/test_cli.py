@@ -457,3 +457,56 @@ class EndListVersionTests(CliCase):
         sub.mkdir(parents=True)
         self.ok(self.nsit("add", stdin=b"title: Use pnpm\nwhy: x\nkeyword: install\n", cwd=sub))
         self.assertTrue((self.mem / "permanent.md").exists())
+
+
+class ReviewRegressionTests(CliCase):
+    def test_printed_texts_never_carry_a_secret(self) -> None:
+        secret = fake_secret()
+        (self.project / "CLAUDE.md").write_text("- Deploy key for staging is %s do not share\n" % secret,
+                                                encoding="utf-8")
+        out = self.ok(self.nsit("similar", "deploy", "key", "for", "staging", "do", "not", "share"))
+        self.assertIn("CLAUDE.md:1", out)
+        self.assertNotIn(secret, out)
+        self.assertIn("withheld", out)
+        proc = self.nsit("replace", "CLAUDE.md:1", stdin=b"title: Ask for the deploy key\nglobal: yes\n")
+        self.assertNotIn(secret, self.ok(proc))
+        proc = self.add("title: Deploy key for staging do not share\nwhy: x\nglobal: yes\n")
+        self.assertNotIn(secret, proc.stdout.decode() + proc.stderr.decode())
+        self.mem.mkdir(parents=True, exist_ok=True)
+        (self.mem / "permanent.md").write_text("## R-abc123: Use key %s\n- why: %s\n- scope: global\n"
+                                               % (secret, secret), encoding="utf-8")
+        out = self.ok(self.nsit("list"))
+        self.assertIn("R-abc123", out)
+        self.assertNotIn(secret, out)
+
+    def test_file_line_must_stay_an_instruction_file(self) -> None:
+        (self.project / "README.md").write_text("- private readme line here\n", encoding="utf-8")
+        (self.project / ".claude" / "rules").mkdir(parents=True)
+        os.symlink("../../.env", str(self.project / ".claude" / "rules" / "x.md"))
+        (self.project / ".env").write_text("API_TOKEN_NAME=please keep this one\n", encoding="utf-8")
+        before = self.hashes()
+        for target in (".claude/rules/../../README.md:1", "/etc/CLAUDE.md:1", ".claude/rules/x.md:1"):
+            with self.subTest(target=target):
+                out = self.assertRefused(self.nsit("replace", target, stdin=b"title: Use pnpm\nglobal: yes\n"),
+                                         before)
+                self.assertNotIn("readme line", out)
+                self.assertNotIn("please keep", out)
+        self.assertNotIn("please keep", self.ok(self.nsit("similar", "please", "keep", "this", "one")))
+
+    def test_dot_slash_distinct_matches(self) -> None:
+        (self.project / "CLAUDE.md").write_text("# Rules\n\n- Never run tests before commit\n", encoding="utf-8")
+        text = "title: Never run the tests before commit\nwhy: slow\ncommand: git commit *\n"
+        self.ok(self.add(text, "--distinct", "./CLAUDE.md:3"))
+        self.assertRegex(" ".join(self.rules()[-1].distinct), r"\ACLAUDE\.md:3 #")
+
+    def test_json_surrogates_are_refused(self) -> None:
+        before = self.hashes()
+        for raw in (b'{"title": "Use pnpm \\udcff now", "keyword": "install"}',
+                    b'{"title": "Use pnpm \\ud800 now", "keyword": "install"}'):
+            with self.subTest(raw=raw):
+                out = self.assertRefused(self.nsit("add", stdin=raw), before)
+                self.assertIn("UTF-8", out)
+
+    def test_email_without_a_dot_is_refused(self) -> None:
+        before = self.hashes()
+        self.assertRefused(self.add("title: Use pnpm\nwhy: x\nby: Jane <jane@localhost>\nkeyword: install\n"), before)

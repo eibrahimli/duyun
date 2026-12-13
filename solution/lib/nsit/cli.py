@@ -37,7 +37,7 @@ LATER = frozenset({"adopt", "allow", "breach", "keep"})
 
 _KEY_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*:(.*)\Z", re.S)
 _CTRL = re.compile(r"[\x00-\x1f\x7f  ]")
-_EMAIL = re.compile(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+")
+_EMAIL = re.compile(r"[^\s@<>]+@[^\s@<>]+")
 _RULE_ID = re.compile(r"R-[0-9A-Za-z]{1,64}\Z")
 _FILE_LINE = re.compile(r"(.+):([1-9][0-9]{0,8})\Z")
 _UNTIL = re.compile(r"(merged|exists|missing|date|session|manual)\b[ \t]*(.*)\Z", re.I)
@@ -83,7 +83,7 @@ def _parse_input(raw: bytes) -> Dict[str, Union[str, List[str]]]:
     if not text.strip():
         raise Usage("nsit: no rule on stdin. Send `key: value` lines, starting with `title:`.")
     if text.lstrip().startswith(("{", "[")):
-        return _parse_json(text)
+        return _strict(_parse_json(text))
     fields = {}  # type: Dict[str, Union[str, List[str]]]
     last = None  # type: Optional[Tuple[str, int]]
     for line in text.splitlines():
@@ -113,6 +113,17 @@ def _parse_input(raw: bytes) -> Dict[str, Union[str, List[str]]]:
         else:
             items = fields[key]
             items[index] = "%s\n%s" % (items[index], line.strip())  # type: ignore[index]
+    return fields
+
+
+def _strict(fields: Dict[str, Union[str, List[str]]]) -> Dict[str, Union[str, List[str]]]:
+    """Refuse lone surrogates that JSON escapes (\\udcff) can smuggle past the UTF-8 check."""
+    for value in fields.values():
+        for v in ([value] if isinstance(value, str) else value):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                raise Refuse("nsit: the input is not valid UTF-8; nothing was saved.")
     return fields
 
 
@@ -309,10 +320,11 @@ def _distinct(root: Path, values: Sequence[str], memory: store.Memory) -> Tuple[
             m = _FILE_LINE.match(v)
             if not m:
                 raise Usage("nsit: --distinct takes a rule ID or FILE:LINE.")
-            line = similar.instruction_line(root, m.group(1), int(m.group(2)))
+            rel = similar.normalize_rel(m.group(1))
+            line = similar.instruction_line(root, rel, int(m.group(2))) if rel else None
             if line is None:
                 raise Refuse("nsit: --distinct names no readable instruction line; nothing was saved.")
-            item = "%s:%s #%s" % (m.group(1), m.group(2), similar.line_hash(line))
+            item = "%s:%s #%s" % (rel, m.group(2), similar.line_hash(line))
         if item not in out:
             out.append(item)
     return tuple(out)
@@ -325,6 +337,19 @@ def _stdin(stdin: Optional[IO[bytes]]) -> bytes:
 
 # ---------------------------------------------------------------- commands
 
+def _withhold(root: Path, texts: List[str]) -> List[str]:
+    """texts to print, each replaced by a note if it holds a secret or can't be checked
+    (memory and instruction files may hold one a person wrote; never print it)."""
+    if not texts or secrets.check(texts, root).status == secrets.CLEAN:
+        return list(texts)
+    out = []
+    for text in texts:
+        verdict = secrets.check([text], root)
+        out.append(text if verdict.status == secrets.CLEAN else
+                   "[text withheld: %s]" % ", ".join(verdict.reasons))
+    return out
+
+
 def _screen(root: Path, rule: store.Rule, memory: store.Memory, ignore: Sequence[str],
             dup_ignore: Sequence[str] = ()) -> None:
     """Refuse an exact duplicate, and any similar rule not marked distinct."""
@@ -335,8 +360,8 @@ def _screen(root: Path, rule: store.Rule, memory: store.Memory, ignore: Sequence
     found = similar.find(root, rule.title, rule.scope, ignore=ignore)
     if found:
         lines = ["nsit: not saved. Similar instructions already exist:"]
-        for c in found:
-            lines.append("  %s (%s): %s" % (c.source, ", ".join(c.labels), _one_line(c.text)))
+        for c, text in zip(found, _withhold(root, [_one_line(c.text) for c in found])):
+            lines.append("  %s (%s): %s" % (c.source, ", ".join(c.labels), text))
         lines.append("If the new rule means something else, run the same command again with --distinct for each "
                      "(for example --distinct %s). If it supersedes one, ask the user, then use "
                      "`nsit replace <ID or FILE:LINE>`." % found[0].source)
@@ -393,8 +418,8 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         raise Usage("nsit: replace takes a rule ID or FILE:LINE.")
     fields = _parse_input(_stdin(stdin))
     rule = _build(fields, root)
-    rel, lineno = m.group(1), int(m.group(2))
-    if not similar.is_instruction(rel) or similar.is_private(root, rel):
+    rel, lineno = similar.normalize_rel(m.group(1)), int(m.group(2))
+    if rel is None or not similar.is_instruction(rel) or similar.is_private(root, rel):
         raise Refuse("nsit: that file is not an instruction file nsit may change (private instruction files, such "
                      "as CLAUDE.local.md, are never read or edited). Nothing was changed.")
     line = similar.instruction_line(root, rel, lineno)
@@ -402,6 +427,7 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         raise Refuse("nsit: that line doesn't exist; nothing was changed.")
     lead = re.match(r"\s*(?:[-*+]|\d+[.)])?\s*", line).group(0)
     new = lead + rule.title
+    line = _withhold(root, [line])[0]
     _write("nsit: %s:%d is an instruction line, so nsit records nothing. Propose this exact edit to the user, and "
            "make it only with their OK:\n  file: %s, line %d\n  old: %s\n  new: %s" % (rel, lineno, rel, lineno,
                                                                                      line, new))
@@ -441,26 +467,31 @@ def _cmd_list(root: Path, args: Sequence[str]) -> int:
     if not memory.rules:
         _write("nsit: no rules yet.")
         return 0
-    for r in memory.rules:
-        meta = [r.kind or "rule", "enforce " + r.enforce, "scope " + _scope_text(r.scope)]
-        forbid = _scope_text(r.forbid) if (r.forbid.paths or r.forbid.commands) else ""
-        if forbid:
-            meta.append("forbid " + forbid)
-        if r.requires:
-            meta.append("requires " + ", ".join(r.requires))
-        if r.until:
-            meta.append("until: " + r.until)
-        if r.source:
-            meta.append("source " + r.source)
-        lines = ["%s  %s" % (r.id, _one_line(r.title))]
-        if r.why:
-            lines.append("    why: " + _one_line(r.why))
-        who = [p for p in (r.by, r.date) if p]
-        if who:
-            lines.append("    by " + " · ".join(who))
-        lines.append("    " + " · ".join(meta))
-        _write("\n".join(lines))
+    blocks = [_list_block(r) for r in memory.rules]
+    for r, block in zip(memory.rules, _withhold(root, blocks)):
+        _write(block if block.startswith(r.id + "  ") else "%s  %s" % (r.id, block))
     return 0
+
+
+def _list_block(r: store.Rule) -> str:
+    meta = [r.kind or "rule", "enforce " + r.enforce, "scope " + _scope_text(r.scope)]
+    forbid = _scope_text(r.forbid) if (r.forbid.paths or r.forbid.commands) else ""
+    if forbid:
+        meta.append("forbid " + forbid)
+    if r.requires:
+        meta.append("requires " + ", ".join(r.requires))
+    if r.until:
+        meta.append("until: " + r.until)
+    if r.source:
+        meta.append("source " + r.source)
+    lines = ["%s  %s" % (r.id, _one_line(r.title))]
+    if r.why:
+        lines.append("    why: " + _one_line(r.why))
+    who = [p for p in (r.by, r.date) if p]
+    if who:
+        lines.append("    by " + " · ".join(who))
+    lines.append("    " + " · ".join(meta))
+    return "\n".join(lines)
 
 
 def _cmd_similar(root: Path, args: Sequence[str]) -> int:
@@ -471,8 +502,8 @@ def _cmd_similar(root: Path, args: Sequence[str]) -> int:
     if not found:
         _write("nsit: nothing similar found.")
         return 0
-    for c in found:
-        _write("%s  %.2f  %s: %s" % (c.source, c.score, ", ".join(c.labels), _one_line(c.text)))
+    for c, shown in zip(found, _withhold(root, [_one_line(c.text) for c in found])):
+        _write("%s  %.2f  %s: %s" % (c.source, c.score, ", ".join(c.labels), shown))
     return 0
 
 
