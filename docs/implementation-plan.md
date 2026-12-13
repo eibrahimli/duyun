@@ -9,7 +9,7 @@
 
 - **Python:** 3.9 or later (macOS `/usr/bin/python3` is 3.9.6). Standard library only, with `from __future__ import annotations`. Use nothing removed in 3.12 or 3.13 (`distutils`, `pipes`, `cgi`, `crypt`).
 - **Nothing external:** no dependencies, database, network access or model calls, so `command` hooks only.
-- **Git:** read-only, always through `env.run_git` (`--no-optional-locks`, with a timeout), and never `fetch`. Commit IDs can be 40 or 64 characters (SHA-1 or SHA-256 repositories). Git is optional: without a repo, git features stay quiet.
+- **Git:** read-only, always through `env.run_git` (`--no-optional-locks`, with a timeout and only the environment variables git needs), and never `fetch`. Commit IDs can be 40 or 64 characters (SHA-1 or SHA-256 repositories). Git is optional: without a repo, git features stay quiet.
 - **Secrets:** nothing kept between sessions may contain a secret. A detected secret and a failed checker are told apart: a hit names only the detector or the `.env` key, a failure says the check failed. A hit saves nothing that contains the secret; a failed check saves nothing at all. Values are never logged, printed or cached.
 - **No silent changes:** existing content and history are never rewritten silently. `replace`, `end` and `allow` are the only ways to replace, end or suspend a rule, and each needs the user's approval (O1).
 - **Private instruction files** are excluded from reading, editing and enforcement (O2). The secret gate still checks the new text Claude is about to write into one, without opening the file (R1).
@@ -71,14 +71,15 @@ Each rule is one block (D2). Text outside the blocks is kept exactly as written.
 | `PostToolUse` (`Edit\|Write\|NotebookEdit\|Bash`) | Track the last edit (including `git add`) and required commands, also within an `&&` chain; record confirmed violations; note `nsit` writes and confirmed fixes; check expiry after git commands that move refs |
 | `PostToolUseFailure` (`Bash`) | Record the failure signature |
 | `Stop` | Secret report; capture backstop (at most one extra turn per prompt, D7) |
-| `SessionEnd` | End this session's `session` rules; delete the session file. `/clear` ends the session too (V3) |
+| `SessionEnd` | End this session's `session` rules; delete the session file (T08). `/clear` ends the session too (V3) |
 
 ### Interfaces (`lib/nsit/`)
 
 ```text
-env      project_root(start=None) -> Path; run_git(root, *args, timeout=3.0) -> str | None
+env      project_root(start=None) -> Path; export_root(root); run_git(root, *args, timeout=3.0) -> str | None
          repo_info(root) -> RepoInfo(is_repo, shallow, head); read_state(root, session=None) -> dict
-         update_state(root, fn, session=None) -> dict
+         update_state(root, fn, session=None) -> dict   (raises Unsafe: nothing saved, .notice says why)
+         prepare(root, now=None) -> str | None (notice); read_nofollow(path, limit) -> bytes | None
 store    Scope(is_global, paths, commands, keywords)
          Rule(id, kind, title, why, scope, forbid, requires, enforce, by, date, commit, refs, until, source, distinct)
          load(root) -> Memory(rules, writable); add(root, rule) -> Rule; replace(root, old_id, rule) -> Rule
@@ -132,6 +133,7 @@ Checked in T00 on 2026-12-13 with Claude Code 2.1.346 on macOS, through `dev/pro
   - Confirmed: only `nsit-probe` loads (plus Claude Code's built-in `cc-plugin-*` plugins), its `SessionStart` `systemMessage` shows, and `solution/` doesn't load.
   - Confirmed: hooks get `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and `CLAUDE_PROJECT_DIR` (equal to the payload's `cwd`); `CLAUDE_ENV_FILE` only at `SessionStart`. `bin/` is on the Bash `PATH`, and plugin variables are not set in Bash.
   - **Flag (T01, V1):** `CLAUDE_PROJECT_DIR` is not set in Bash either, so `nsit` run by Claude always finds the root through the fallbacks (memory folder, git top level, current folder).
+  - Confirmed in T01 (headless, Haiku): a variable a `SessionStart` hook exports through `CLAUDE_ENV_FILE` (`export NAME='…'`, a path with a space) is set in Claude's Bash, after a `cd` and in a subagent's Bash.
   - Confirmed: `allowed-tools: Bash(nsit add *)` runs `nsit add … <<'EOF'` without a prompt; `nsit list` and `nsit end` still need approval.
   - **Flag (T12, V6):** `claude plugin validate` warns that claude.ai refuses plugins with files in `bin/`. Claude Code and marketplace installs load them; only a claude.ai directory submission is affected.
 - **Context and decisions**
@@ -191,18 +193,18 @@ Deps: T00 · Files: `.claude-plugin/plugin.json`, `../.claude-plugin/marketplace
 - Set the manifest owner (`eibrahimli`) and description.
 - `dispatch.py` puts `lib/` on `sys.path`, routes events to handlers, merges their results, and turns any exception into exit 0.
 - `dev/test` runs `unittest` on `/usr/bin/python3` and on the newest `python3`.
-- **Root:** hooks use `CLAUDE_PROJECT_DIR`. The CLI uses `CLAUDE_PROJECT_DIR` if set, else the nearest folder above that holds `.claude/project-memory/`, else the git top level, else the current folder. Claude's Bash doesn't set `CLAUDE_PROJECT_DIR` (V1), so there the CLI finds the root through the memory folder, which `SessionStart` creates together with `.state/`.
-- **Git:** `run_git` detects folders that aren't repos, and shallow clones.
+- **Root:** hooks use `CLAUDE_PROJECT_DIR`. The CLI uses `CLAUDE_PROJECT_DIR` if set, else `NSIT_PROJECT_ROOT`, else the nearest folder above that holds `.claude/project-memory/`, else the git top level, else the current folder. Claude's Bash doesn't set `CLAUDE_PROJECT_DIR` (V1), so `SessionStart` exports `NSIT_PROJECT_ROOT` through `CLAUDE_ENV_FILE`: the CLI then uses the hooks' root, also in a project nested inside another project with its own memory folder. The memory folder, which `SessionStart` creates together with `.state/`, is the fallback when `nsit` runs outside Claude.
+- **Git:** `run_git` detects folders that aren't repos, and shallow clones. Git gets only the variables it needs to find itself and the user's config (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CEILING_DIRECTORIES`), so `GIT_DIR` and the like can't redirect it.
 - **State:** `.state/` is created together with its `.gitignore`. State holds only IDs, commit IDs, branch names, paths, counters, booleans, globs, failure signatures, file hashes and source references with line hashes. Any other text is refused.
-- **Writes:** `update_state` writes atomically (`os.replace`) while holding `fcntl.flock` on `.state/lock`. Corrupt files are reset. Session files older than 7 days are removed.
+- **Writes:** `update_state` writes atomically (`os.replace`) while holding `fcntl.flock` on `.state/lock`, and raises `env.Unsafe` when it can't save safely (a symlinked or unreadable state path), writing nothing. Corrupt files are reset. Session files older than 7 days are removed; deleting a session's file at its `SessionEnd` is T08's.
 - **Symlinks:** memory, state and lock files are opened with no-follow, and the memory folder and `.state/` must be real folders inside the project. Otherwise nothing is read or written, and a notice says why.
 - [ ] `claude plugin validate solution` passes, also from a path that contains a space.
 - [ ] Every hook fires without errors in a try-plugin session. Claude can run `nsit --version` as a plain command.
 - [ ] Tests pass on both interpreters. A handler that raises, or a payload that isn't valid UTF-8, gives exit 0 and no output (RF6).
 - [ ] Two processes writing at once never corrupt the state, and corrupt JSON recovers. Two sessions in one project never read each other's session file (RF6).
-- [ ] From a subfolder, and in a monorepo whose project is a subfolder of the repo, the CLI (with `CLAUDE_PROJECT_DIR` unset, as in Claude's Bash) and the hooks find the same root.
+- [ ] From a subfolder, in a monorepo whose project is a subfolder of the repo, and in a project nested inside another project with its own memory folder, the CLI (with `CLAUDE_PROJECT_DIR` unset and `CLAUDE_ENV_FILE` sourced, as in Claude's Bash) and the hooks find the same root.
 - [ ] `git check-ignore` confirms `.state/` is ignored. Free text is refused. No call creates `.git/index.lock`. Outside a repo, every function returns cleanly, and in a SHA-256 repository `repo_info` gives 64-character IDs (RF6).
-- [ ] A symlinked `state.json`, lock file or `.state/` folder is neither read nor written, and its target stays untouched.
+- [ ] A symlinked `state.json`, lock file or `.state/` folder is neither read nor written, and its target stays untouched; `update_state` raises instead of reporting success. Git ignores `GIT_DIR` and other variables outside its list.
 
 ### T02 Secret guard
 Deps: T01 · Files: `lib/nsit/secrets.py`, `tests/test_secrets.py`
@@ -297,6 +299,7 @@ Deps: T01, T03, T04 · Files: `lib/nsit/deliver.py`, `tests/test_deliver.py`
 
 ### T08 Temporary rules and expiry
 Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `skills/remember/SKILL.md`, `tests/test_expiry.py`
+- **Session file cleanup:** at `SessionEnd` (any reason, `clear` included), after ending the session's `session` rules, delete `.state/session-<id>.json` under the state lock, without following symlinks. Files whose `SessionEnd` never ran go in the 7-day purge (T01).
 - **Kinds:** `merged <branch-glob> -> <target>`, `exists <path>`, `missing <path>`, `date YYYY-MM-DD`, `session` and `manual`. For `merged`, the target defaults to `origin/HEAD`, otherwise `main` or `master`. Evidence is commit IDs and ancestry only, never commit or author dates. When the evidence is unclear, the rule stays active.
 - **Observations:** `add` records the target's commit ID. `add` and every check record each matching branch's tip, and whether the target (local or remote-tracking) contains it.
 - **`merged`** expires only when both hold:
@@ -316,6 +319,7 @@ Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `skills/remember/SKILL.md`, `test
 - [ ] A merge commit made after the rule was recorded expires it, citing its commit ID, also when the merge happened between sessions and in a SHA-256 repository (RF6). A branch that was observed and later fast-forwarded expires it too, even after more commits.
 - [ ] These stay active: a branch with commits after its merge, a new empty branch, a squash merge, an uncommitted merge, and a fast-forward that was never observed. Changing commit dates changes nothing.
 - [ ] `exists` and `missing` follow the index, not untracked files or unstaged deletions. A past date expires the rule. A `session` rule doesn't show in a parallel session and is gone after its session ends, also by `/clear`. `nsit keep` silences the notice.
+- [ ] `SessionEnd` deletes that session's file and no other session's; a symlinked session file is removed as a link, its target untouched.
 
 ### T09 Enforcement, adoption and approvals
 Deps: T05, T07, T08 · Files: `lib/nsit/enforce.py`, `lib/nsit/cli.py`, `skills/remember/SKILL.md`, `tests/test_enforce.py`
@@ -415,7 +419,7 @@ All decided and built in: D1–D10 (D2 now also handles ID collisions, T04) and 
 | R1 | The secret gate checks only the new text Claude is about to write into a private file, never opening or changing the file | T09 |
 | R2 | A lesson gives at most one reminder (a pause) before its failed command is repeated, and never becomes a blocking rule | T06, T07, T09 |
 | R3 | Clear written rules come only from the strict pattern; anything else needs `nsit adopt` | T09 |
-| V1 | Claude's Bash has no `CLAUDE_PROJECT_DIR`: the CLI finds the root through the memory folder that `SessionStart` creates | T01 |
+| V1 | Claude's Bash has no `CLAUDE_PROJECT_DIR`: `SessionStart` exports `NSIT_PROJECT_ROOT` through `CLAUDE_ENV_FILE`, so the CLI uses the hooks' root, nested projects included; outside Claude it falls back to the nearest memory folder | T01 |
 | V2 | The skill sends only `key: value` input, because Claude Code stops JSON heredocs for approval | T05, T06 |
 | V3 | `/clear` is a session end: `session` rules, exceptions and the shown-rules record end with it, since the new session ID has no link to the old one | T07, T08 |
 | V4 | What `SessionStart` adds on `resume` is added again, once, at the first prompt of that session | T07 |
