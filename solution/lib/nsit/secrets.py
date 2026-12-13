@@ -73,7 +73,9 @@ SECRET_WORDS = frozenset(KEYWORD_NAMES) | {"key", "apikey"}
 # Keywords whose value a person chooses: an identifier or a capitalised word after them is
 # still refused.
 CHOSEN = frozenset({"password", "passcode", "passphrase"})
-PIN_VALUE = re.compile(r"\d{3,}")  # "pin react@18" is a dependency rule, "PIN 4821" isn't
+# A PIN is digits, or after a separator anything with a digit. A version (pin: ^18.2.0,
+# pin: v20) or a package (pin react@18, pin: node/20) is a dependency rule.
+VERSION = re.compile(r"[v^~<>=!]*\d+(?:\.[\dxX*]+)+\S*|v\d+|.*[@/].*")
 COMMON_WORDS = frozenset("""
     see from in stored required none limit is was the a an to for of on at by with via and
     or not no must should will can may be set unset here there it this that your our their
@@ -95,6 +97,7 @@ PLACEHOLDER = re.compile(
 # or a lowercase dotted name with an underscore (config.api_token).
 CALL = re.compile(r"(?P<name>[A-Za-z_][\w.?]*)[(\[]")
 CODE_WINDOW = 300
+LITERAL_ARGS = re.compile(r"[^A-Za-z_()\s][^A-Za-z_()]*\)")  # only digits and symbols
 DOTTED = re.compile(r"(?:self|this|cls)(?:\??\.\w+)+|(?=[\w.]*_)[a-z_]\w*(?:\.[A-Za-z_]\w*)+")
 NAME_PARTS = re.compile(r"[_.]+|(?<=[a-z0-9])(?=[A-Z])")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
@@ -128,6 +131,11 @@ ENV_LINE = re.compile(r"\s*(?:export\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)\s*=\s
 SECRET_KEY_PART = re.compile(
     r"PASS|PASSWORDS?|PASSWD|PASSCODE|PASSPHRASE|PWD|PIN|SECRETS?|TOKENS?|KEYS?|APIKEY|AUTH"
     r"|AUTHTOKEN|CREDENTIALS?")
+# Inside a run-together name (PGPASSWORD, SECRETKEY): these anywhere, PASS or PWD at the
+# end (DBPASS, MYSQLPWD), except words that only end that way.
+SECRET_KEY_WORD = re.compile(r"PASSWORD|PASSWD|PASSCODE|PASSPHRASE|SECRET|TOKEN|CREDENTIAL|APIKEY")
+SECRET_KEY_END = re.compile(r".*(?:PASS|PWD)")
+NOT_SECRET_KEYS = frozenset({"BYPASS", "COMPASS", "SURPASS", "TRESPASS", "OLDPWD"})
 # A key ending in one of these names a setting about the secret, not the secret.
 SETTING_SUFFIXES = frozenset("""
     URL URI HOST PORT PATH FILE DIR TTL EXPIRY EXPIRES TIMEOUT PROVIDER PREFIX HEADER NAME
@@ -230,7 +238,8 @@ def _keyword_hits(text: str) -> Iterable[Tuple[int, int, str]]:
         if value is None or _harmless(value):
             continue
         if name == "PIN":
-            if not PIN_VALUE.fullmatch(value):
+            if VERSION.fullmatch(value) or not (
+                    value.isdigit() or (m.group("sep") and any(c.isdigit() for c in value))):
                 continue
         elif not quote and _names_secret(value, kw):
             continue  # a variable holding the secret: pwd = pwd, token = current_token
@@ -252,6 +261,8 @@ def _is_code(text: str, start: int, raw: str) -> bool:
     m = CALL.match(window)
     if m:
         after = window[m.end():]
+        if window[m.end() - 1] == "(" and "." not in m.group("name") and LITERAL_ARGS.match(after):
+            return False  # hunter(2), Pass(123): a password, not a call
         if "." in m.group("name") or not after.strip() or ")" in after or "]" in after:
             return True
     return bool(DOTTED.fullmatch(raw.rstrip(_PUNCT)))
@@ -423,11 +434,19 @@ def _env_value(raw: str) -> str:
     return re.split(r"\s+#", raw, 1)[0].strip()
 
 
+def _secret_key_part(part: str) -> bool:
+    if SECRET_KEY_PART.fullmatch(part):
+        return True
+    if part in NOT_SECRET_KEYS:
+        return False
+    return bool(SECRET_KEY_WORD.search(part) or SECRET_KEY_END.fullmatch(part))
+
+
 def _compare(key: str, value: str) -> bool:
     if PLACEHOLDER.fullmatch(value) or PLAIN_URL.fullmatch(value):
         return False  # placeholders, paths and URLs without a password
     parts = [p for p in re.split(r"[_.-]+", key.upper()) if p]
-    if parts and parts[-1] not in SETTING_SUFFIXES and any(SECRET_KEY_PART.fullmatch(p) for p in parts):
+    if parts and parts[-1] not in SETTING_SUFFIXES and any(_secret_key_part(p) for p in parts):
         return len(value) >= MIN_SECRET_VALUE
     return (len(value) >= MIN_OTHER_VALUE and not NUMBER.fullmatch(value)
             and value.lower() not in BOOLEAN)

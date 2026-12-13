@@ -432,6 +432,42 @@ class ReviewFindingsTest(SecretCase):
         self.write_env(".env", b'CERT="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"\n')
         self.assertClean("a -----BEGIN CERTIFICATE----- header")
 
+    def test_clear_pin_and_password_values(self) -> None:
+        for text, value, reason in (
+            ("PIN: " + "12", "12", "PIN value"),
+            ("pin=" + "7", "7", "PIN value"),
+            ("PIN: " + "ab12cd", "ab12cd", "PIN value"),
+            ("PIN " + "12", "12", "PIN value"),
+            ("password: " + "hunter(2)", "hunter(2)", "password value"),
+            ("password = " + "Pass(123)", "Pass(123)", "password value"),
+        ):
+            with self.subTest(text=text):
+                self.assertSecret(text, value, reason)
+        for text in (
+            "pin react@18", "pin: ^18.2.0", 'pin: "18.2.0"', "pin: v20", "pin: 20.x",
+            "pin: >=3.11", "pin: react@18.2", "pin: node/20", "pin react to the major version",
+            "token = next(g)", "password = auth[2]", "password = getpass()", "PlainToken = group(Number, Name)",
+            "password = bytes(memoryview(pw))", "password: Optional[str] = None", "pwd = pwd",
+        ):
+            with self.subTest(text=text):
+                self.assertClean(text)
+
+    def test_env_combined_key_names(self) -> None:
+        self.write_env(".env", b"\n".join([
+            b"PGPASSWORD=pg12", b"DBPASS=db34", b"SECRETKEY=sk56", b"MYSQLPWD=my78",
+            b"APIKEY=ak90", b"GITHUBTOKEN=gh12", b"AWSCREDENTIALS=aw34",
+            b"MONKEY=mk56", b"BYPASS=bp78", b"COMPASS=cp90", b"MAPPING=mp12", b"AUTHOR=au34",
+            b"PGPASSFILE=pf56",
+        ]) + b"\n")
+        for key, value in (("PGPASSWORD", "pg12"), ("DBPASS", "db34"), ("SECRETKEY", "sk56"),
+                           ("MYSQLPWD", "my78"), ("APIKEY", "ak90"), ("GITHUBTOKEN", "gh12"),
+                           ("AWSCREDENTIALS", "aw34")):
+            with self.subTest(key=key):
+                self.assertSecret("use " + value + " now", value, ".env key " + key)
+        for value in ("mk56", "bp78", "cp90", "mp12", "au34", "pf56"):
+            with self.subTest(value=value):
+                self.assertClean("use " + value + " now")
+
     def test_large_inputs_are_fast(self) -> None:
         self.write_env(".env", "".join("K%d_TOKEN=value%dzz\n" % (i, i) for i in range(1000)).encode())
         cases = (
