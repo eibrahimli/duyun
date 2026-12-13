@@ -158,7 +158,7 @@ Deps: T00 · Files: `.claude-plugin/plugin.json`, `../.claude-plugin/marketplace
 - `dev/test` runs `unittest` on `/usr/bin/python3` and on the newest `python3`.
 - **Root:** hooks use `CLAUDE_PROJECT_DIR`. The CLI uses `CLAUDE_PROJECT_DIR` if set, else the nearest folder above that holds `.claude/project-memory/`, else the git top level, else the current folder.
 - **Git:** `run_git` detects folders that aren't repos, and shallow clones.
-- **State:** `.state/` is created together with its `.gitignore`. State holds only IDs, commit IDs, branch names, paths, counters, booleans, globs, failure signatures and source references with line hashes. Any other text is refused.
+- **State:** `.state/` is created together with its `.gitignore`. State holds only IDs, commit IDs, branch names, paths, counters, booleans, globs, failure signatures, file hashes and source references with line hashes. Any other text is refused.
 - **Writes:** `update_state` writes atomically (`os.replace`) while holding `fcntl.flock` on `.state/lock`. Corrupt files are reset. Session files older than 7 days are removed.
 - **Symlinks:** memory, state and lock files are opened with no-follow, and the memory folder and `.state/` must be real folders inside the project. Otherwise nothing is read or written, and a notice says why.
 - [ ] `claude plugin validate solution` passes, also from a path that contains a space.
