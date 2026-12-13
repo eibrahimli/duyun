@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import sys
+import unicodedata
 from collections import namedtuple
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +30,9 @@ Part.__doc__ = ("words: unquoted words, the executable's file name first; joiner
 
 MAX_DEPTH = 3
 MAX_COMMAND = 1024 * 1024
+# Default for match_path: macOS and Windows disks treat letter case (and, on macOS,
+# accents written in either Unicode form) as the same name.
+FOLD_CASE = sys.platform in ("darwin", "win32")
 
 # Prefixes that run the command after them, and shell words that start a command.
 WRAPPERS = frozenset({"sudo", "env", "command", "exec", "time", "nohup"})
@@ -75,14 +80,19 @@ def rel_path(root: Union[str, Path], path: Union[str, Path]) -> Optional[str]:
         return "."
     prefix = base.rstrip("/") + "/"
     if full.startswith(prefix):
-        rel = full[len(prefix):]
-    elif _folds_case(base) and (full + "/").lower().startswith(prefix.lower()):
-        rel = full[len(prefix):]
-        if not rel:
-            return "."
-    else:
+        return full[len(prefix):]
+    if not _folds_case(base):
         return None
-    return _disk_case(base, rel) if _folds_case(base) else rel
+    # Same disk, other spelling of the root: compare names as the disk does.
+    base_names, names = base.rstrip("/").split("/"), full.split("/")
+    if len(names) < len(base_names) or any(
+            _fold(a) != _fold(b) for a, b in zip(base_names, names)):
+        return None
+    return "/".join(names[len(base_names):]) or "."
+
+
+def _fold(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 @lru_cache(maxsize=64)
@@ -95,25 +105,6 @@ def _folds_case(base: str) -> bool:
         return os.path.samefile(base, flipped)
     except (OSError, ValueError):
         return False
-
-
-def _disk_case(base: str, rel: str) -> str:
-    """``rel`` with each existing name spelled as on disk, so case can't dodge a glob."""
-    out, cur = [], base
-    for name in rel.split("/"):
-        try:
-            names = os.listdir(cur) if cur is not None else []
-        except OSError:
-            names = []
-        if name not in names:
-            same = [n for n in names if n.lower() == name.lower()]
-            if len(same) == 1:
-                name = same[0]
-            else:
-                cur = None
-        out.append(name)
-        cur = os.path.join(cur, name) if cur is not None else None
-    return "/".join(out)
 
 
 def _segments(pattern: str) -> List[str]:
@@ -141,7 +132,7 @@ def _segment_rx(seg: str) -> str:
 
 
 @lru_cache(maxsize=512)
-def _path_rx(pattern: str) -> Optional[Pattern[str]]:
+def _path_rx(pattern: str, fold: bool) -> Optional[Pattern[str]]:
     segs = _segments(pattern)
     if not segs:
         return None
@@ -157,18 +148,24 @@ def _path_rx(pattern: str) -> Optional[Pattern[str]]:
                 rx = rx[:-1] + "(?:/.*)?"  # drop the "/" before it: the folder itself counts
         else:
             rx += _segment_rx(seg) + ("" if i == last else "/")
-    return re.compile(rx, re.DOTALL)
+    return re.compile(rx, re.DOTALL | (re.IGNORECASE if fold else 0))
 
 
-def match_path(pattern: str, rel: str) -> bool:
-    """Whether project-relative ``rel`` (from ``rel_path``) matches path glob ``pattern``."""
+def match_path(pattern: str, rel: str, fold: Optional[bool] = None) -> bool:
+    """Whether project-relative ``rel`` (from ``rel_path``) matches path glob ``pattern``.
+
+    With ``fold`` (default ``FOLD_CASE``) letter case and Unicode form are ignored, as
+    the disk ignores them."""
     if not isinstance(pattern, str) or not isinstance(rel, str):
         return False
+    fold = FOLD_CASE if fold is None else fold
+    if fold:
+        pattern, rel = unicodedata.normalize("NFC", pattern), unicodedata.normalize("NFC", rel)
     while rel.startswith("./"):
         rel = rel[2:]
     if rel in ("", "."):
         return False
-    rx = _path_rx(pattern)
+    rx = _path_rx(pattern, fold)
     return bool(rx and rx.fullmatch(rel))
 
 
@@ -195,6 +192,8 @@ def pattern_error(kind: str, pattern: str) -> Optional[str]:
         return "a command pattern must be one command, without ; | & ( ) or substitutions"
     if any(q in pattern for q in "'\"\\"):
         return "a command pattern is matched against unquoted words: leave out quotes and backslashes"
+    if any(w.startswith("#") for w in pattern.split()):
+        return "a command pattern can't hold a # comment: comments are never run"
     head = pattern.split()[0]
     first = _basename(head)
     if not first or first.endswith("/") or "*" in first or "?" in first:
@@ -313,7 +312,11 @@ class _Parser:
             if item is not None:
                 items.append((joiner, item))
                 joiner, pending = None, False
-                item.bg = sep == "&"
+                if sep == "&":  # the whole &&, || or | chain before it goes to the background
+                    for k in range(len(items) - 1, -1, -1):
+                        items[k][1].bg = True
+                        if items[k][0] not in ("&&", "||", "|"):
+                            break
             elif sep in ("&&", "||", "|") or (pending and sep in (";", "&")):
                 raise _Fail
             if sep in ("eof", "end"):
@@ -519,13 +522,19 @@ class _Parser:
         start, found = self.i, len(subs)
         nxt = s[self.i + 1:self.i + 2]
         if s.startswith("$((", self.i):
-            level, j = 2, self.i + 3
-            while level and j < n:
-                level += {"(": 1, ")": -1}.get(s[j], 0)
-                j += 1
-            if level:
-                raise _Fail
-            self.i = j
+            level = 2
+            self.i += 3
+            while level:
+                if self.i >= n:
+                    raise _Fail
+                c = s[self.i]
+                if c == "$":
+                    self.dollar(depth, subs, [], True)
+                elif c == "`":
+                    self.backtick(depth, subs, [])
+                else:
+                    level += {"(": 1, ")": -1}.get(c, 0)
+                    self.i += 1
         elif nxt == "(":
             self.substitution(depth, subs, 2)
         elif nxt == "{":
@@ -632,9 +641,10 @@ def _after_wrapper(name: str, toks: List[List[Any]], i: int,
         if opt == "--":
             break
         if opt.startswith("--"):
-            flag, value = opt, None  # type: Tuple[str, Optional[str]]
-            if "=" in opt or opt not in with_arg:
+            flag, eq, attached = opt.partition("=")
+            if flag not in with_arg:
                 continue
+            value = attached if eq else None  # type: Optional[str]
         else:
             if name == "command" and ("v" in opt or "V" in opt):
                 return None
@@ -646,8 +656,16 @@ def _after_wrapper(name: str, toks: List[List[Any]], i: int,
             value = toks[i][0] if i < len(toks) else None
             i += 1
         if split and name == "env" and flag in ("-S", "--split-string") and value:
-            return [[w, "w", len(w)] for w in value.split()] + toks[i:], 0
+            toks, i, split = _split_string(value) + toks[i:], 0, False
     return toks, i
+
+
+def _split_string(value: str) -> List[List[Any]]:
+    """The tokens of ``env -S STRING``: one simple command, quotes removed."""
+    seq = _Parser(value).parse(MAX_DEPTH)  # no substitutions
+    if len(seq) != 1 or not isinstance(seq[0][1], _Cmd):
+        raise _Fail
+    return seq[0][1].tokens
 
 
 def _words(tokens: List[List[Any]]) -> List[str]:
@@ -717,27 +735,36 @@ def _cd(folder: Optional[str], args: List[str]) -> Optional[str]:
 
 def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[str],
              out: List[Part], later: List[Tuple[Any, int, Optional[str]]]) -> Optional[str]:
-    """Append the parts of ``seq`` to ``out``, queue nested commands, return the folder."""
+    """Append the parts of ``seq`` to ``out``, queue nested commands, return the folder.
+
+    A cd counts for what follows it, except inside a pipeline, a ( … ) subshell or a
+    background (&) chain: there it lasts only until that ends."""
+    chain = ("&&", "||", "|")
+    saved = folder
     for k, (joiner, item) in enumerate(seq):
         nxt = seq[k + 1][0] if k + 1 < len(seq) else None
+        piped = joiner == "|" or nxt == "|"
+        if item.bg and joiner not in chain:
+            saved = folder
         if isinstance(item, _Group):
             start = len(out)
             after = _flatten(item.body, item.depth, folder, out, later)
             if len(out) > start:
                 out[start] = out[start]._replace(joiner=joiner)
             later.extend((sub, d, folder) for sub, d in item.subs)
-            if not (item.subshell or item.bg or joiner == "|" or nxt == "|"):
+            if not (item.subshell or piped):
                 folder = after
-            continue
-        words = _words(item.tokens)
-        out.append(Part(words, joiner, folder))
-        later.extend((sub, d, folder) for sub, d in item.subs)
-        script = _inline_script(words)
-        if script is not None:
-            later.append((_Parser(script).parse(depth + 1), depth + 1, folder))
-        if (words and words[0] in ("cd", "pushd") and not item.bg
-                and joiner != "|" and nxt != "|"):
-            folder = _cd(folder, words[1:])
+        else:
+            words = _words(item.tokens)
+            out.append(Part(words, joiner, folder))
+            later.extend((sub, d, folder) for sub, d in item.subs)
+            script = _inline_script(words)
+            if script is not None:
+                later.append((_Parser(script).parse(depth + 1), depth + 1, folder))
+            if words and words[0] in ("cd", "pushd") and not piped:
+                folder = _cd(folder, words[1:])
+        if item.bg and nxt not in chain:
+            folder = saved  # the background chain ends here
     return folder
 
 

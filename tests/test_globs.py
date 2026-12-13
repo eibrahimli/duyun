@@ -335,15 +335,58 @@ class ReviewRegressions(ProjectCase):
         self.assertIsNotNone(parts, repr(cmd))
         return parts
 
+    def folding(self) -> bool:
+        return os.path.exists(str(self.project).upper()) and str(self.project).upper() != str(self.project)
+
     def test_letter_case_on_a_case_insensitive_disk(self) -> None:
         (self.project / "Src").mkdir()
         (self.project / "Src" / "a.ts").write_text("x", encoding="utf-8")
-        upper = str(self.project).upper()
-        if not os.path.exists(str(self.project / "SRC" / "A.TS")) or not os.path.exists(upper):
+        if not self.folding():
             self.skipTest("this disk tells letter case apart")
-        self.assertEqual(globs.rel_path(self.project, "SRC/A.TS"), "Src/a.ts")
-        self.assertEqual(globs.rel_path(upper, "src/A.ts"), "Src/a.ts")
-        self.assertEqual(globs.rel_path(self.project, upper + "/sRC/new.ts"), "Src/new.ts")
+        upper = str(self.project).upper()
+        for root in (self.project, upper):
+            for p in ("SRC/A.TS", "src/A.ts", upper + "/sRC/new.ts", str(self.project / "Src" / "a.ts")):
+                rel = globs.rel_path(root, p)
+                self.assertIsNotNone(rel, (root, p))
+                for pattern in ("src/*.ts", "Src/**", "SRC/*.TS"):
+                    self.assertTrue(globs.match_path(pattern, rel), (pattern, rel))
+        self.assertEqual(globs.rel_path(upper, str(self.project)), ".")
+
+    def test_accents_spelled_two_ways_on_a_folding_disk(self) -> None:
+        nfd = self.tmp / "cafe\u0301"
+        nfd.mkdir()
+        if not self.folding() or not os.path.exists(str(self.tmp / "caf\u00e9")):
+            self.skipTest("this disk tells spellings apart")
+        rel = globs.rel_path(nfd, str(self.tmp / "caf\u00e9" / "d\u00e9j\u00e0" / "a.md"))
+        self.assertIsNotNone(rel)
+        self.assertTrue(globs.match_path("de\u0301ja\u0300/*.md", rel))
+
+    def test_fold_can_be_chosen(self) -> None:
+        self.assertTrue(globs.match_path("src/*.ts", "SRC/A.TS", fold=True))
+        self.assertFalse(globs.match_path("src/*.ts", "SRC/A.TS", fold=False))
+        self.assertTrue(globs.match_path("caf\u00e9/*.md", "cafe\u0301/a.md", fold=True))
+        self.assertFalse(globs.match_path("caf\u00e9/*.md", "cafe\u0301/a.md", fold=False))
+
+    def test_rel_path_is_cheap_in_a_big_folder(self) -> None:
+        big = self.project / "big"
+        big.mkdir()
+        for k in range(3000):
+            (big / ("f%d" % k)).touch()
+        start = time.perf_counter()
+        for _ in range(100):
+            globs.rel_path(self.project, "big/F2999")
+        self.assertLess((time.perf_counter() - start) / 100, 0.002)
+
+    def test_second_review_parser_cases(self) -> None:
+        def folders(cmd: str) -> list:
+            return [p.folder for p in self.parts_of(cmd)]
+        self.assertEqual(folders("cd web && npm i & npm test"), [".", "web", "."])
+        self.assertEqual(folders("cd web || true & npm test"), [".", "web", "."])
+        self.assertEqual(folders("cd web; npm i & npm test"), [".", "web", "web"])
+        for cmd in ("env --split-string='npm i'", "env -S \"'npm' i\"", "env -S '-i npm i'",
+                    "echo $(( $(npm i) + 1 ))", "echo $(( `npm i` ))"):
+            self.assertTrue(matches("npm i", cmd), cmd)
+        self.assertIsNotNone(globs.pattern_error("command", "npm test # x"))
 
     def test_background_and_piped_cd_do_not_carry_over(self) -> None:
         def folders(cmd: str) -> list:
