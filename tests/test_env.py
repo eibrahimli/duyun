@@ -1,0 +1,360 @@
+"""T01: project root, git, state and symlink handling in nsit.env."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+from support import LIB, ProjectCase
+
+from nsit import env
+
+
+def state_dir(root: Path) -> Path:
+    return root / ".claude" / "project-memory" / ".state"
+
+
+class RootTest(ProjectCase):
+    def test_hook_root_is_claude_project_dir(self) -> None:
+        sub = self.project / "a" / "b"
+        sub.mkdir(parents=True)
+        self.assertEqual(env.project_root(sub), self.project)
+
+    def test_cli_root_from_subfolder_uses_memory_folder(self) -> None:
+        self.init_repo()
+        env.prepare(self.project)
+        sub = self.project / "src" / "deep"
+        sub.mkdir(parents=True)
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        self.assertEqual(env.project_root(sub), self.project)
+
+    def test_monorepo_subproject_hook_and_cli_agree(self) -> None:
+        repo = self.init_repo(self.tmp / "mono")
+        app = repo / "apps" / "web"
+        (app / "src").mkdir(parents=True)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(app)
+        hook_root = env.project_root(app / "src")
+        env.prepare(hook_root)
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        self.assertEqual(hook_root, app)
+        self.assertEqual(env.project_root(app / "src"), app)
+
+    def test_fallback_git_toplevel_then_cwd(self) -> None:
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        repo = self.init_repo()
+        sub = repo / "x"
+        sub.mkdir()
+        self.assertEqual(env.project_root(sub), repo)
+        plain = self.tmp / "plain" / "y"
+        plain.mkdir(parents=True)
+        self.assertEqual(env.project_root(plain), plain)
+
+    def test_symlinked_project_folder_gives_same_root(self) -> None:
+        link = self.tmp / "link to project"
+        link.symlink_to(self.project)
+        env.prepare(self.project)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(link)
+        self.assertEqual(env.project_root(), self.project)
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        self.assertEqual(env.project_root(link / ".claude"), self.project)
+
+    def test_symlinked_memory_folder_is_not_a_root(self) -> None:
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "project-memory").symlink_to(elsewhere)
+        sub = self.project / "s"
+        sub.mkdir()
+        self.assertEqual(env.project_root(sub), sub)
+
+
+class GitTest(ProjectCase):
+    def test_not_a_repo(self) -> None:
+        info = env.repo_info(self.project)
+        self.assertEqual(info, env.RepoInfo(False, False, None))
+        self.assertIsNone(env.run_git(self.project, "rev-parse", "HEAD"))
+
+    def test_repo_head_and_shallow_clone(self) -> None:
+        src = self.init_repo()
+        (src / "two.txt").write_text("2\n", encoding="utf-8")
+        self.git("add", "two.txt")
+        self.git("commit", "-q", "-m", "second")
+        head = self.git("rev-parse", "HEAD").strip()
+        info = env.repo_info(src)
+        self.assertEqual(info, env.RepoInfo(True, False, head))
+        clone = self.tmp / "clone"
+        self.git("clone", "-q", "--depth", "1", "file://" + str(src), str(clone))
+        self.assertEqual(env.repo_info(clone), env.RepoInfo(True, True, head))
+
+    def test_unborn_head(self) -> None:
+        self.git("init", "-q", "-b", "main")
+        self.assertEqual(env.repo_info(self.project), env.RepoInfo(True, False, None))
+
+    def test_sha256_repository_gives_64_char_ids(self) -> None:
+        self.init_repo(sha256=True)
+        head = env.repo_info(self.project).head
+        self.assertIsNotNone(head)
+        self.assertEqual(len(head), 64)
+
+    def test_no_index_lock_needed_or_created(self) -> None:
+        self.init_repo()
+        (self.project / "README.txt").write_text("changed\n", encoding="utf-8")
+        lock = self.project / ".git" / "index.lock"
+        lock.write_bytes(b"")
+        # A held index lock makes any git call that wants it fail, so these succeed only lock-free.
+        self.assertIsNotNone(env.run_git(self.project, "status", "--porcelain"))
+        self.assertTrue(env.repo_info(self.project).is_repo)
+        env.prepare(self.project)
+        env.update_state(self.project, lambda s: {"head_commit": "abc123"})
+        lock.unlink()
+        env.run_git(self.project, "status", "--porcelain")
+        env.repo_info(self.project)
+        self.assertFalse(lock.exists())
+
+    def test_refuses_commands_that_change_or_fetch(self) -> None:
+        for sub in ("fetch", "pull", "push", "commit", "add", "checkout", "gc"):
+            with self.assertRaises(ValueError):
+                env.run_git(self.project, sub)
+
+    def _stub_git(self, body: str) -> None:
+        stub = self.tmp / "stubbin"
+        stub.mkdir()
+        script = stub / "git"
+        script.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        script.chmod(0o755)
+        os.environ["PATH"] = str(stub)
+
+    def test_timeout_returns_none(self) -> None:
+        self._stub_git("sleep 5")
+        start = time.monotonic()
+        self.assertIsNone(env.run_git(self.project, "rev-parse", "HEAD", timeout=0.3))
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_missing_git_returns_none(self) -> None:
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        os.environ["PATH"] = str(empty)
+        self.assertIsNone(env.run_git(self.project, "rev-parse", "HEAD"))
+        self.assertEqual(env.repo_info(self.project), env.RepoInfo(False, False, None))
+
+    def test_invalid_utf8_output_does_not_crash(self) -> None:
+        self._stub_git(r"printf 'br\377anch\n'")
+        out = env.run_git(self.project, "rev-parse", "--abbrev-ref", "HEAD")
+        self.assertEqual(out.encode("utf-8", "surrogateescape"), b"br\xffanch\n")
+
+
+class StateTest(ProjectCase):
+    def test_prepare_creates_ignored_state_folder(self) -> None:
+        self.init_repo()
+        self.assertIsNone(env.prepare(self.project))
+        sd = state_dir(self.project)
+        self.assertTrue(sd.is_dir())
+        self.assertEqual((sd / ".gitignore").read_text(encoding="utf-8"), "*\n")
+        env.update_state(self.project, lambda s: {"count": 1})
+        env.update_state(self.project, lambda s: {"count": 2}, session="s1")
+        for name in ("state.json", "session-s1.json", "lock", ".gitignore"):
+            rel = ".claude/project-memory/.state/" + name
+            res = subprocess.run(["git", "check-ignore", "-q", rel], cwd=str(self.project))
+            self.assertEqual(res.returncode, 0, name)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+
+    def test_round_trip_allowed_kinds(self) -> None:
+        state = {
+            "violation_count_by_id": {"R-3f2a9c": 2},
+            "head_commit": "a" * 64,
+            "base_branch": "feature/redesign-2",
+            "last_edit_path": "src/my file.ts",
+            "scope_globs": ["npm *", "src/**/*.py"],
+            "sig": "0123456789abcdef",
+            "file_hashes": ["sha256:" + "b" * 64],
+            "source": "CLAUDE.md:12 #a1b2c3d4",
+            "commit_by_branch": {"main": "9f8e7d6"},
+            "shown_ids_by_agent": {"main": ["R-3f2a9c"], "agent-1": []},
+            "keep": True,
+            "nested": {"seen_at": 1765600000.5, "flags": [True, None, 3]},
+        }
+        out = env.update_state(self.project, lambda s: state)
+        self.assertEqual(out, state)
+        self.assertEqual(env.read_state(self.project), state)
+
+    def test_fn_may_mutate_in_place(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+
+        def bump(s: dict) -> None:
+            s["count"] += 1
+
+        self.assertEqual(env.update_state(self.project, bump), {"count": 2})
+
+    def test_free_text_is_refused(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        before = (state_dir(self.project) / "state.json").read_bytes()
+        bad = [
+            {"note": "the staging password is hunter2"},
+            {"prompt": "use pnpm"},
+            {"title_path": "line one\nline two"},
+            {"rule_id": "has space"},
+            {"head_commit": "not a commit"},
+            {"Bad Key": 1},
+            {"count_by_id": {"free text key": 1}},
+            {"items": ["loose string"]},
+            {"base_branch": "a..b"},
+            {"source": "CLAUDE.md line twelve"},
+        ]
+        for value in bad:
+            with self.subTest(value=list(value)):
+                with self.assertRaises(ValueError) as cm:
+                    env.update_state(self.project, lambda s, v=value: v)
+                self.assertNotIn("hunter2", str(cm.exception))
+        self.assertEqual((state_dir(self.project) / "state.json").read_bytes(), before)
+
+    def test_corrupt_state_recovers(self) -> None:
+        env.prepare(self.project)
+        path = state_dir(self.project) / "state.json"
+        for junk in (b"{not json", b"\xff\xfe\x00", b"[1, 2]", b'{"note": "free text here"}'):
+            with self.subTest(junk=junk):
+                path.write_bytes(junk)
+                self.assertEqual(env.read_state(self.project), {})
+                self.assertEqual(env.update_state(self.project, lambda s: dict(s, count=1)), {"count": 1})
+                self.assertEqual(json.loads(path.read_bytes()), {"count": 1})
+
+    def test_sessions_are_separate(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1}, session="aaa-1")
+        env.update_state(self.project, lambda s: {"count": 2}, session="bbb-2")
+        self.assertEqual(env.read_state(self.project, session="aaa-1"), {"count": 1})
+        self.assertEqual(env.read_state(self.project, session="bbb-2"), {"count": 2})
+        self.assertEqual(env.read_state(self.project, session="ccc-3"), {})
+        self.assertEqual(env.read_state(self.project), {})
+
+    def test_session_id_cannot_escape(self) -> None:
+        for bad in ("../state", "a/b", "", ".hidden", "x" * 200):
+            with self.assertRaises(ValueError):
+                env.read_state(self.project, session=bad)
+            with self.assertRaises(ValueError):
+                env.update_state(self.project, lambda s: {}, session=bad)
+
+    def test_old_session_files_are_removed(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1}, session="old")
+        env.update_state(self.project, lambda s: {"count": 1}, session="new")
+        sd = state_dir(self.project)
+        now = 2_000_000_000.0
+        os.utime(str(sd / "session-old.json"), (now - 8 * 86400, now - 8 * 86400))
+        os.utime(str(sd / "session-new.json"), (now - 6 * 86400, now - 6 * 86400))
+        env.prepare(self.project, now=now)
+        self.assertFalse((sd / "session-old.json").exists())
+        self.assertTrue((sd / "session-new.json").exists())
+
+    def test_parallel_writers_never_corrupt(self) -> None:
+        env.prepare(self.project)
+        script = textwrap.dedent("""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            from pathlib import Path
+            from nsit import env
+            root = Path(sys.argv[2])
+            def bump(s):
+                s["count"] = s.get("count", 0) + 1
+            for _ in range(int(sys.argv[3])):
+                env.update_state(root, bump)
+                env.update_state(root, bump, session=sys.argv[4])
+                assert isinstance(env.read_state(root), dict)
+        """)
+        procs = [
+            subprocess.Popen([sys.executable, "-I", "-c", script, str(LIB), str(self.project), "60", "s%d" % i])
+            for i in range(4)
+        ]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=120), 0)
+        self.assertEqual(env.read_state(self.project), {"count": 240})
+        for i in range(4):
+            self.assertEqual(env.read_state(self.project, session="s%d" % i), {"count": 60})
+        leftovers = [p.name for p in state_dir(self.project).iterdir() if p.name.startswith("nsit-tmp-")]
+        self.assertEqual(leftovers, [])
+
+    def test_nested_update_does_not_deadlock(self) -> None:
+        def outer(s: dict) -> dict:
+            env.update_state(self.project, lambda t: {"count": 7}, session="inner")
+            return {"count": 1}
+
+        env.update_state(self.project, outer)
+        self.assertEqual(env.read_state(self.project, session="inner"), {"count": 7})
+
+
+class SymlinkTest(ProjectCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = self.tmp / "target"
+        self.target.mkdir()
+        self.victim = self.target / "victim.json"
+        self.victim.write_bytes(b'{"count": 99}')
+
+    def assert_untouched(self) -> None:
+        self.assertEqual(self.victim.read_bytes(), b'{"count": 99}')
+
+    def test_symlinked_state_json(self) -> None:
+        env.prepare(self.project)
+        link = state_dir(self.project) / "state.json"
+        link.symlink_to(self.victim)
+        self.assertEqual(env.read_state(self.project), {})
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assertTrue(link.is_symlink())
+        self.assert_untouched()
+        self.assertIn("state.json", env.prepare(self.project) or "")
+
+    def test_symlinked_session_file(self) -> None:
+        env.prepare(self.project)
+        (state_dir(self.project) / "session-s1.json").symlink_to(self.victim)
+        self.assertEqual(env.read_state(self.project, session="s1"), {})
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}, session="s1"), {})
+        self.assert_untouched()
+
+    def test_symlinked_lock(self) -> None:
+        env.prepare(self.project)
+        (state_dir(self.project) / "lock").unlink()
+        (state_dir(self.project) / "lock").symlink_to(self.victim)
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assertEqual(env.read_state(self.project), {})
+        self.assertFalse((state_dir(self.project) / "state.json").exists())
+        self.assert_untouched()
+        self.assertIn("lock", env.prepare(self.project) or "")
+
+    def test_symlinked_state_folder(self) -> None:
+        mem = self.project / ".claude" / "project-memory"
+        mem.mkdir(parents=True)
+        (mem / ".state").symlink_to(self.target)
+        notice = env.prepare(self.project)
+        self.assertIn(".state", notice or "")
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assertEqual(env.read_state(self.project), {})
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
+        self.assert_untouched()
+
+    def test_symlinked_memory_folder(self) -> None:
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude" / "project-memory").symlink_to(self.target)
+        self.assertIsNotNone(env.prepare(self.project))
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
+
+    def test_symlinked_claude_folder(self) -> None:
+        (self.project / ".claude").symlink_to(self.target)
+        self.assertIsNotNone(env.prepare(self.project))
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
+
+    def test_read_nofollow(self) -> None:
+        real = self.project / "real.txt"
+        real.write_bytes(b"ok\xff")
+        link = self.project / "link.txt"
+        link.symlink_to(real)
+        self.assertEqual(env.read_nofollow(real), b"ok\xff")
+        self.assertIsNone(env.read_nofollow(link))
+        self.assertIsNone(env.read_nofollow(self.project / "missing"))
+        self.assertIsNone(env.read_nofollow(self.project))
+        fifo = self.project / "fifo"
+        os.mkfifo(str(fifo))
+        self.assertIsNone(env.read_nofollow(fifo))
