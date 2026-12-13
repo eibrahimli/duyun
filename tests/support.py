@@ -21,7 +21,7 @@ if str(LIB) not in sys.path:
 ENV_KEYS = (
     "HOME", "CLAUDE_PROJECT_DIR", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PATH",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PATH", "NSIT_PROJECT_ROOT", "CLAUDE_ENV_FILE",
 )
 
 
@@ -36,7 +36,7 @@ class ProjectCase(unittest.TestCase):
         self.project = self.tmp / "project"
         self.project.mkdir()
         self._saved = {k: os.environ.get(k) for k in ENV_KEYS}
-        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "NSIT_PROJECT_ROOT", "CLAUDE_ENV_FILE"):
             os.environ.pop(k, None)
         os.environ.update({
             "HOME": str(self.home),

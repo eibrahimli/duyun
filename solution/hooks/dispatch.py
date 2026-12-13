@@ -102,6 +102,11 @@ def _prepare(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     return {"notice": notice, "context": notice} if notice else None
 
 
+def _export_root(payload: Dict[str, Any], root: Path) -> None:
+    from nsit import env
+    env.export_root(root)
+
+
 def render(event: str, results: Sequence[Any]) -> Optional[Dict[str, Any]]:
     """Merge handler results into the hook output for this event, or None."""
     limit = LIMITS.get(event, DEFAULT_LIMIT)
@@ -155,7 +160,7 @@ def handle(event: str, raw: bytes, handlers: Optional[Sequence[Handler]] = None)
         return ""
     cwd = payload.get("cwd")
     root = env.project_root(cwd if isinstance(cwd, str) and cwd else None)
-    steps: List[Handler] = [_prepare] if event == "SessionStart" else []
+    steps: List[Handler] = [_prepare, _export_root] if event == "SessionStart" else []
     steps += list(handlers) if handlers is not None else _handlers(event)
     results = []
     for step in steps:

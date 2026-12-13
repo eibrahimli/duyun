@@ -43,6 +43,52 @@ class RootTest(ProjectCase):
         self.assertEqual(hook_root, app)
         self.assertEqual(env.project_root(app / "src"), app)
 
+    def test_nested_memory_folders_use_the_session_root(self) -> None:
+        mono = self.init_repo(self.tmp / "mono")
+        web = mono / "apps" / "web"
+        (web / "src").mkdir(parents=True)
+        env.prepare(mono)
+        env.prepare(web)
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        os.environ["NSIT_PROJECT_ROOT"] = str(mono)
+        self.assertEqual(env.project_root(web / "src"), mono)
+        os.environ["NSIT_PROJECT_ROOT"] = str(web)
+        self.assertEqual(env.project_root(mono), web)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(mono)
+        self.assertEqual(env.project_root(web), mono)
+
+    def test_session_root_that_is_gone_is_ignored(self) -> None:
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        os.environ["NSIT_PROJECT_ROOT"] = str(self.tmp / "gone")
+        env.prepare(self.project)
+        self.assertEqual(env.project_root(self.project / ".claude"), self.project)
+
+    def test_export_root_writes_a_line_bash_can_source(self) -> None:
+        for name in ("plain", "with space", "it's $HOME `x`"):
+            with self.subTest(name=name):
+                root = self.tmp / name
+                root.mkdir()
+                env_file = self.tmp / ("env-" + str(len(name)))
+                env_file.write_text("export OTHER=1\n", encoding="utf-8")
+                os.environ["CLAUDE_ENV_FILE"] = str(env_file)
+                env.export_root(root)
+                out = subprocess.run(["bash", "-c", 'source "$1"; printf %s "$NSIT_PROJECT_ROOT"', "-",
+                                      str(env_file)], stdout=subprocess.PIPE, check=True).stdout
+                self.assertEqual(out.decode("utf-8"), str(root))
+                self.assertTrue(env_file.read_text(encoding="utf-8").startswith("export OTHER=1\n"))
+
+    def test_export_root_skips_odd_roots_and_missing_file(self) -> None:
+        env.export_root(self.project)  # no CLAUDE_ENV_FILE: nothing to do
+        env_file = self.tmp / "envfile"
+        os.environ["CLAUDE_ENV_FILE"] = str(env_file)
+        env.export_root(self.tmp / "line\nbreak")
+        self.assertFalse(env_file.exists())
+        target = self.tmp / "target"
+        target.write_text("", encoding="utf-8")
+        env_file.symlink_to(target)
+        env.export_root(self.project)
+        self.assertEqual(target.read_text(encoding="utf-8"), "")
+
     def test_fallback_git_toplevel_then_cwd(self) -> None:
         os.environ.pop("CLAUDE_PROJECT_DIR")
         repo = self.init_repo()
@@ -139,6 +185,31 @@ class GitTest(ProjectCase):
         script.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         script.chmod(0o755)
         os.environ["PATH"] = str(stub)
+
+    def test_git_gets_only_the_variables_it_needs(self) -> None:
+        os.environ["NSIT_FAKE_TOKEN"] = "not-for-git"
+        os.environ["GIT_DIR"] = str(self.tmp / "elsewhere")
+        try:
+            self._stub_git("exec /usr/bin/env")
+            out = env.run_git(self.project, "version")
+        finally:
+            os.environ.pop("NSIT_FAKE_TOKEN")
+        names = {line.split("=", 1)[0] for line in out.splitlines() if "=" in line}
+        shell_added = {"PWD", "SHLVL", "_", "OLDPWD"}
+        self.assertLessEqual(names - shell_added, set(env.GIT_ENV_KEEP) | {"GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT"})
+        self.assertNotIn("NSIT_FAKE_TOKEN", names)
+        self.assertNotIn("GIT_DIR", names)
+        self.assertIn("GIT_CONFIG_GLOBAL", names)
+
+    def test_git_dir_in_environment_does_not_redirect(self) -> None:
+        other = self.init_repo(self.tmp / "other")
+        (other / "x.txt").write_text("x", encoding="utf-8")
+        self.git("add", "x.txt", cwd=other)
+        self.git("commit", "-q", "-m", "x", cwd=other)
+        self.init_repo()
+        head = self.git("rev-parse", "HEAD").strip()
+        os.environ["GIT_DIR"] = str(other / ".git")
+        self.assertEqual(env.repo_info(self.project).head, head)
 
     def test_timeout_returns_none(self) -> None:
         self._stub_git("sleep 5")
@@ -344,6 +415,11 @@ class SymlinkTest(ProjectCase):
         self.victim = self.target / "victim.json"
         self.victim.write_bytes(b'{"count": 99}')
 
+    def assert_update_refused(self, session: str | None = None) -> None:
+        with self.assertRaises(env.Unsafe) as cm:
+            env.update_state(self.project, lambda s: {"count": 1}, session=session)
+        self.assertTrue(cm.exception.notice.startswith("nsit: project memory is off"))
+
     def assert_untouched(self) -> None:
         self.assertEqual(self.victim.read_bytes(), b'{"count": 99}')
 
@@ -352,7 +428,7 @@ class SymlinkTest(ProjectCase):
         link = state_dir(self.project) / "state.json"
         link.symlink_to(self.victim)
         self.assertEqual(env.read_state(self.project), {})
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assert_update_refused()
         self.assertTrue(link.is_symlink())
         self.assert_untouched()
         self.assertIn("state.json", env.prepare(self.project) or "")
@@ -361,14 +437,14 @@ class SymlinkTest(ProjectCase):
         env.prepare(self.project)
         (state_dir(self.project) / "session-s1.json").symlink_to(self.victim)
         self.assertEqual(env.read_state(self.project, session="s1"), {})
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}, session="s1"), {})
+        self.assert_update_refused(session="s1")
         self.assert_untouched()
 
     def test_symlinked_lock(self) -> None:
         env.prepare(self.project)
         (state_dir(self.project) / "lock").unlink()
         (state_dir(self.project) / "lock").symlink_to(self.victim)
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assert_update_refused()
         self.assertEqual(env.read_state(self.project), {})
         self.assertFalse((state_dir(self.project) / "state.json").exists())
         self.assert_untouched()
@@ -380,7 +456,7 @@ class SymlinkTest(ProjectCase):
         (mem / ".state").symlink_to(self.target)
         notice = env.prepare(self.project)
         self.assertIn(".state", notice or "")
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assert_update_refused()
         self.assertEqual(env.read_state(self.project), {})
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
         self.assert_untouched()
@@ -389,14 +465,26 @@ class SymlinkTest(ProjectCase):
         (self.project / ".claude").mkdir()
         (self.project / ".claude" / "project-memory").symlink_to(self.target)
         self.assertIsNotNone(env.prepare(self.project))
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assert_update_refused()
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
 
     def test_symlinked_claude_folder(self) -> None:
         (self.project / ".claude").symlink_to(self.target)
         self.assertIsNotNone(env.prepare(self.project))
-        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {})
+        self.assert_update_refused()
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["victim.json"])
+
+    def test_unreadable_state_is_not_overwritten(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        env.update_state(self.project, lambda s: {"count": 5})
+        path = state_dir(self.project) / "state.json"
+        path.chmod(0)
+        try:
+            self.assert_update_refused()
+        finally:
+            path.chmod(0o644)
+        self.assertEqual(json.loads(path.read_bytes()), {"count": 5})
 
     def test_read_nofollow(self) -> None:
         real = self.project / "real.txt"

@@ -75,6 +75,26 @@ class SubprocessTest(ProjectCase):
         self.assertEqual((res.returncode, res.stdout), (0, b""))
         self.assertTrue((self.project / ".claude" / "project-memory" / ".state" / ".gitignore").is_file())
 
+    def test_cli_in_nested_project_uses_the_session_root(self) -> None:
+        mono = self.init_repo(self.tmp / "mono")
+        web = mono / "apps" / "web"
+        (web / "src").mkdir(parents=True)
+        for root in (web, mono):  # both have memory folders; the session runs in mono
+            env = dict(os.environ, CLAUDE_PROJECT_DIR=str(root), CLAUDE_ENV_FILE=str(self.tmp / "envfile"))
+            data = fixture("session_start_startup.json")
+            data["cwd"] = str(root)
+            res = run_hook("SessionStart", json.dumps(data).encode("utf-8"), env=env)
+            self.assertEqual((res.returncode, res.stdout), (0, b""))
+        # Claude's Bash: CLAUDE_PROJECT_DIR unset, CLAUDE_ENV_FILE sourced, run from the nested project.
+        bash_env = dict(os.environ)
+        bash_env.pop("CLAUDE_PROJECT_DIR")
+        script = 'source "$1"; cd "$2"; "$3" -I -c "import sys; sys.path.insert(0, sys.argv[1]); ' \
+                 'from nsit import env; print(env.project_root())" "$4"'
+        out = subprocess.run(["bash", "-c", script, "-", str(self.tmp / "envfile"), str(web / "src"),
+                              sys.executable, str(SOLUTION / "lib")],
+                             stdout=subprocess.PIPE, env=bash_env, check=True).stdout
+        self.assertEqual(out.decode("utf-8").strip(), str(mono))
+
     def test_session_start_notice_for_symlinked_state(self) -> None:
         mem = self.project / ".claude" / "project-memory"
         mem.mkdir(parents=True)

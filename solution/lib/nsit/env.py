@@ -43,35 +43,51 @@ GIT_READ_ONLY = frozenset({
     "version", "config",
 })
 GIT_CONFIG_READ = frozenset({"--get", "--get-all", "--get-regexp"})
+# Passed to git from the environment: finding git and the user's config (safe.directory
+# included). Nothing else, so GIT_DIR and the like can't redirect it and no secret
+# reaches it.
+GIT_ENV_KEEP = ("PATH", "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES")
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 
+ROOT_VAR = "NSIT_PROJECT_ROOT"
 RepoInfo = namedtuple("RepoInfo", "is_repo shallow head")
 RepoInfo.__doc__ = "is_repo: bool, shallow: bool, head: commit ID (40 or 64 hex) or None"
 
 
-class _Unsafe(Exception):
-    """A memory or state path is a symlink or not the right kind of file."""
+class Unsafe(Exception):
+    """A memory or state path is a symlink, not the right kind of file, or unreadable,
+    so nothing was saved. ``notice`` says why, for the user."""
 
     def __init__(self, rel: str, what: str) -> None:
         super().__init__(rel)
         self.rel = rel
         self.what = what
 
+    @property
+    def notice(self) -> str:
+        kind = "folder" if self.what.endswith("folder") else "file"
+        return ("nsit: project memory is off because `%s` is %s. nsit reads and writes nothing "
+                "there until it is a real %s inside the project." % (self.rel, self.what, kind))
 
-class _Gone(_Unsafe):
+
+class _Gone(Unsafe):
     """.state/ disappeared while locking: writers start again."""
 
 
 # ---------------------------------------------------------------- root and git
 
 def project_root(start: Union[str, Path, None] = None) -> Path:
-    """CLAUDE_PROJECT_DIR, else the nearest folder holding .claude/project-memory/,
-    else the git top level, else the start folder (default: the current folder)."""
-    env_dir = os.environ.get("CLAUDE_PROJECT_DIR")
-    if env_dir and os.path.isdir(env_dir):
-        return Path(env_dir).resolve()
+    """CLAUDE_PROJECT_DIR (hooks), else NSIT_PROJECT_ROOT (Claude's Bash, exported by
+    SessionStart through CLAUDE_ENV_FILE), else the nearest folder holding
+    .claude/project-memory/, else the git top level, else the start folder (default:
+    the current folder)."""
+    for var in ("CLAUDE_PROJECT_DIR", ROOT_VAR):
+        env_dir = os.environ.get(var)
+        if env_dir and os.path.isdir(env_dir):
+            return Path(env_dir).resolve()
     here = (Path(start) if start is not None else Path.cwd()).resolve()
     while not here.is_dir() and here != here.parent:
         here = here.parent
@@ -82,6 +98,23 @@ def project_root(start: Union[str, Path, None] = None) -> Path:
     if top and top.strip("\n"):
         return Path(top.strip("\n")).resolve()
     return here
+
+
+def export_root(root: Union[str, Path]) -> None:
+    """At SessionStart, export NSIT_PROJECT_ROOT through CLAUDE_ENV_FILE, which Claude
+    Code sources before each Bash command, so `nsit` uses the hooks' root (V1)."""
+    env_file = os.environ.get("CLAUDE_ENV_FILE")
+    text = str(root)
+    if not env_file or _CTRL.search(text):
+        return
+    import shlex
+    line = "export %s=%s\n" % (ROOT_VAR, shlex.quote(text))
+    try:
+        fd = os.open(env_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "ab") as f:
+            f.write(line.encode("utf-8", "surrogateescape"))
+    except OSError:  # a symlinked or unwritable file: the CLI falls back to the memory folder
+        pass
 
 
 def run_git(root: Union[str, Path], *args: str, timeout: float = 3.0) -> Optional[str]:
@@ -96,7 +129,8 @@ def run_git(root: Union[str, Path], *args: str, timeout: float = 3.0) -> Optiona
     import signal
     import subprocess
     cmd = ["git", "--no-optional-locks", "-C", str(root), *args]
-    run_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    run_env = {k: os.environ[k] for k in GIT_ENV_KEEP if k in os.environ}
+    run_env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
     try:
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env=run_env, start_new_session=True) as proc:
@@ -169,7 +203,7 @@ def _is_real_dir(path: Path) -> bool:
 
 def _state_dir(root: Path, create: bool) -> Optional[Path]:
     """The .state folder, after checking each part is a real folder (not a symlink).
-    None if it doesn't exist and create is False. Raises _Unsafe."""
+    None if it doesn't exist and create is False. Raises Unsafe."""
     path = Path(root)
     parts = (*MEMORY_PARTS, STATE_NAME)
     for i, name in enumerate(parts):
@@ -186,7 +220,7 @@ def _state_dir(root: Path, create: bool) -> Optional[Path]:
                 pass
             mode = os.lstat(str(path)).st_mode
         if not stat.S_ISDIR(mode):
-            raise _Unsafe(rel, "a symlink or not a folder")
+            raise Unsafe(rel, "a symlink or not a folder")
     ignore = path / ".gitignore"
     if create and not os.path.lexists(str(ignore)):
         try:
@@ -246,11 +280,11 @@ def _acquire(sd: Path, exclusive: bool) -> int:
         except FileNotFoundError:
             raise _Gone(STATE_NAME, "gone")
         except OSError as e:
-            raise _Unsafe(rel, "a symlink or not a regular file" if e.errno == errno.ELOOP
+            raise Unsafe(rel, "a symlink or not a regular file" if e.errno == errno.ELOOP
                           else "not readable and writable")
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise _Unsafe(rel, "a symlink or not a regular file")
+                raise Unsafe(rel, "a symlink or not a regular file")
             fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
             st = os.fstat(fd)
             try:
@@ -263,13 +297,7 @@ def _acquire(sd: Path, exclusive: bool) -> int:
             os.close(fd)
             raise
         os.close(fd)
-    raise _Unsafe(rel, "replaced while locking")
-
-
-def _notice(problem: _Unsafe) -> str:
-    return ("nsit: project memory is off because `%s` is %s. nsit reads and writes nothing "
-            "there until it is a real %s inside the project."
-            % (problem.rel, problem.what, "folder" if problem.what.endswith("folder") else "file"))
+    raise Unsafe(rel, "replaced while locking")
 
 
 def prepare(root: Union[str, Path], now: Optional[float] = None) -> Optional[str]:
@@ -279,8 +307,8 @@ def prepare(root: Union[str, Path], now: Optional[float] = None) -> Optional[str
     now = time.time() if now is None else now
     try:
         return _retry_gone(lambda: _prepare(root, now))
-    except _Unsafe as problem:
-        return _notice(problem)
+    except Unsafe as problem:
+        return problem.notice
 
 
 def _retry_gone(op: Callable[[], Any]) -> Any:
@@ -289,7 +317,7 @@ def _retry_gone(op: Callable[[], Any]) -> Any:
             return op()
         except _Gone:
             continue
-    raise _Unsafe(STATE_NAME, "deleted while in use")
+    raise Unsafe(STATE_NAME, "deleted while in use")
 
 
 def _prepare(root: Path, now: float) -> None:
@@ -303,7 +331,7 @@ def _prepare(root: Path, now: float) -> None:
                 os.unlink(entry.path)
         st_path = sd / STATE_FILE
         if os.path.lexists(str(st_path)) and not stat.S_ISREG(os.lstat(str(st_path)).st_mode):
-            raise _Unsafe("/".join((*MEMORY_PARTS, STATE_NAME, STATE_FILE)),
+            raise Unsafe("/".join((*MEMORY_PARTS, STATE_NAME, STATE_FILE)),
                           "a symlink or not a regular file")
 
 
@@ -344,20 +372,18 @@ def read_state(root: Union[str, Path], session: Optional[str] = None) -> Dict[st
             return {}
         with _lock(sd, exclusive=False):
             return _parse(read_nofollow(sd / name))
-    except _Unsafe:
+    except Unsafe:
         return {}
 
 
 def update_state(root: Union[str, Path], fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
                  session: Optional[str] = None) -> Dict[str, Any]:
     """Read, apply fn (which returns the new state or changes it in place), check and
-    write atomically under the lock. Returns the new state, or {} when the state path
-    is unsafe and nothing was written. Raises ValueError for text state may not hold."""
+    write atomically under the lock. Returns the new state. Raises Unsafe when a state
+    path is a symlink or unreadable, ValueError for text state may not hold; either
+    way nothing is written."""
     name = _state_name(session)
-    try:
-        return _retry_gone(lambda: _update(Path(root), fn, name))
-    except _Unsafe:
-        return {}
+    return _retry_gone(lambda: _update(Path(root), fn, name))
 
 
 def _update(root: Path, fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
@@ -370,9 +396,16 @@ def _update(root: Path, fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
         _updating.add(job)
         try:
             path = sd / name
-            if os.path.lexists(str(path)) and not stat.S_ISREG(os.lstat(str(path)).st_mode):
-                return {}
-            current = _parse(read_nofollow(path))
+            rel = "/".join((*MEMORY_PARTS, STATE_NAME, name))
+            raw = read_nofollow(path)
+            if raw is None and os.path.lexists(str(path)):
+                st = os.lstat(str(path))
+                if not stat.S_ISREG(st.st_mode):
+                    raise Unsafe(rel, "a symlink or not a regular file")
+                if st.st_size <= MAX_READ:
+                    raise Unsafe(rel, "not readable")
+                raw = b""  # too large to be ours: corrupt, so reset
+            current = _parse(raw)
             new = fn(current)
             if new is None:
                 new = current
