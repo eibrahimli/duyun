@@ -59,6 +59,8 @@ class SubprocessTest(ProjectCase):
     def payload(self, name: str) -> bytes:
         data = fixture(name)
         data["cwd"] = str(self.project)
+        if "prompt" in data:  # the fixture's prompt is a cue that capture (T06) answers; test dispatch alone
+            data["prompt"] = "Add a login page."
         return json.dumps(data).encode("utf-8")
 
     def test_every_fixture_exits_0_quietly(self) -> None:
