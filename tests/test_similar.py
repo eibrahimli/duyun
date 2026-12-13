@@ -244,6 +244,20 @@ class ReviewRegressionTests(SimilarCase):
         self.assertEqual(found[0].source, "pkg/.claude/CLAUDE.md:1")
         self.assertIn("same scope", found[0].labels)
 
+    def test_frontmatter_brace_globs(self) -> None:
+        self.write(".claude/rules/ts.md", '---\npaths: "{src,lib}/**/*.ts"\n---\n- Use npm for installs here\n')
+        found = similar.find(self.project, "Use pnpm for installs here", Scope(False, ("src/**",)))
+        self.assertIn("same scope", found[0].labels)
+        self.write(".claude/rules/ts.md", '---\npaths: ["src/**/*.{ts,tsx}", "lib/**"]\n---\n- Use npm for installs here\n')
+        found = similar.find(self.project, "Use pnpm for installs here", Scope(False, ("web/**",)))
+        self.assertIn("different scope", found[0].labels)
+
+    def test_unnormalised_path_counts_as_private(self) -> None:
+        self.write("CLAUDE.md", "- x y\n")
+        self.assertTrue(similar.is_private(self.project, "./CLAUDE.md"))
+        self.assertTrue(similar.is_private(self.project, "a/../CLAUDE.md"))
+        self.assertFalse(similar.is_private(self.project, "CLAUDE.md"))
+
     def test_normalize_rel(self) -> None:
         self.assertEqual(similar.normalize_rel("./CLAUDE.md"), "CLAUDE.md")
         self.assertEqual(similar.normalize_rel("a//b/CLAUDE.md"), "a/b/CLAUDE.md")

@@ -231,8 +231,9 @@ def _front_paths(lines: List[str]) -> List[str]:
         m = _FRONT_PATHS.match(line)
         if m:
             in_paths = True
-            inline = m.group(1).strip().strip("[]")
-            out.extend(x.strip().strip("\"'") for x in inline.split(",") if x.strip().strip("\"'"))
+            inline = m.group(1).strip()
+            items = _split_list(inline[1:-1]) if inline.startswith("[") and inline.endswith("]") else [inline]
+            out.extend(x.strip().strip("\"'") for x in items if x.strip().strip("\"'"))
             continue
         if in_paths and line.lstrip().startswith("- "):
             item = line.lstrip()[2:].strip().strip("\"'")
@@ -241,6 +242,21 @@ def _front_paths(lines: List[str]) -> List[str]:
         elif line.strip() and not line.startswith((" ", "\t")):
             in_paths = False
     return [p for p in out if normalize_rel(p.rstrip("/") or "x") is not None]
+
+
+def _split_list(text: str) -> List[str]:
+    """Split on commas outside braces, so `{ts,tsx}` stays one glob."""
+    out, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth = max(0, depth - 1)
+        elif c == "," and depth == 0:
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return out
 
 
 def _memory_entries(root: Path) -> Iterator[_Entry]:
@@ -308,7 +324,7 @@ def _score(a: str, b: str) -> float:
 def _prefix(pattern: str) -> List[str]:
     out = []
     for seg in pattern.strip("/").split("/"):
-        if not seg or seg == "." or any(c in seg for c in "*?["):
+        if not seg or seg == "." or any(c in seg for c in "*?[{"):
             break
         out.append(seg.casefold() if globs.FOLD_CASE else seg)
     return out
