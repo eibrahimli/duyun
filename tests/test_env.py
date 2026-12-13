@@ -1,6 +1,7 @@
 """T01: project root, git, state and symlink handling in nsit.env."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import textwrap
 import time
 import unittest
+import warnings
 from pathlib import Path
 
 from support import LIB, ProjectCase
@@ -599,8 +601,12 @@ class PermissionTest(ProjectCase):
         sd = state_dir(self.project)
         os.utime(str(sd / "session-old.json"), (1_000_000, 1_000_000))
         self.chmod(sd, 0o500)
-        notice = env.prepare(self.project, now=2_000_000_000.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            notice = env.prepare(self.project, now=2_000_000_000.0)
+            gc.collect()
         self.assertIn(".state", notice or "")
+        self.assertEqual([str(w.message) for w in caught if w.category is ResourceWarning], [])
 
     def test_memory_folder_not_writable(self) -> None:
         mem = self.project / ".claude" / "project-memory"

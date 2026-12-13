@@ -352,12 +352,13 @@ def _denied(root: Path, filename: Any) -> Unsafe:
 def _prepare(root: Path, now: float) -> None:
     sd = _state_dir(root, create=True)
     with _lock(sd, exclusive=True):
-        for entry in os.scandir(str(sd)):
-            if not (entry.name.startswith("session-") and entry.name.endswith(".json")):
-                continue
-            st = entry.stat(follow_symlinks=False)
-            if now - st.st_mtime > SESSION_MAX_AGE:
-                os.unlink(entry.path)
+        with os.scandir(str(sd)) as entries:
+            for entry in entries:
+                if not (entry.name.startswith("session-") and entry.name.endswith(".json")):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if now - st.st_mtime > SESSION_MAX_AGE:
+                    os.unlink(entry.path)
         _read_state_file(sd, STATE_FILE)
 
 
