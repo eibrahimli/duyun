@@ -596,3 +596,56 @@ class SecondReviewRegressionTests(CliCase):
         self.assertEqual(code, 1, out + err)
         self.assertIn("duplicate", out + err)
         self.assertEqual(len(self.rules()), 1)
+
+
+class LockRegressionTests(CliCase):
+    def test_rejected_add_creates_no_state(self) -> None:
+        self.mem.mkdir(parents=True)
+        (self.mem / "permanent.md").write_text("## R-abc123: Use pnpm, not npm\n- scope: keywords install\n",
+                                               encoding="utf-8")
+        before = self.hashes()
+        proc = self.add("title: use pnpm not npm\nwhy: x\nkeyword: install\n")
+        self.assertRefused(proc, before)
+        self.assertFalse((self.mem / ".state").exists())
+
+    def test_refused_by_the_store_creates_no_state(self) -> None:
+        self.mem.mkdir(parents=True)
+        (self.mem / "permanent.md").write_text("<<<<<<< HEAD\n## R-abc123: A\n=======\n>>>>>>> x\n", encoding="utf-8")
+        before = self.hashes()
+        out = self.assertRefused(self.add("title: Leave the checkout page alone\nwhy: x\nkeyword: checkout\n"), before)
+        self.assertIn("conflict", out)
+        self.assertFalse((self.mem / ".state").exists())
+
+    def test_secret_checks_run_without_the_lock(self) -> None:
+        from nsit import env
+        real_check = secrets.check
+        held = []
+
+        def check(texts, root):
+            held.append(bool(env._held))
+            return real_check(texts, root)
+
+        with mock.patch.object(secrets, "check", check):
+            code, out, err = self.run_cli("add", stdin=b"title: Use pnpm\nwhy: x\nkeyword: install\n")
+            self.assertEqual(code, 0, out + err)
+            rid = self.rules()[0].id
+            code, out, err = self.run_cli("replace", rid, stdin=b"title: Use pnpm always\nwhy: y\nkeyword: install\n")
+            self.assertEqual(code, 0, out + err)
+        self.assertTrue(held)
+        self.assertFalse(any(held), held)
+
+    def test_add_racing_inside_the_store_saves_once(self) -> None:
+        rule = store.Rule(title="Use pnpm, not npm", why="lockfile", scope=store.Scope(False, (), (), ("install",)))
+        fired = []
+
+        def checkpoint(stage):
+            if stage == "planned" and not fired:
+                fired.append(stage)
+                store.add(self.project, rule)  # another nsit add wins between planning and writing
+
+        with mock.patch.object(store, "_checkpoint", checkpoint):
+            code, out, err = self.run_cli("add", stdin=b"title: Use pnpm, not npm\nwhy: x\nkeyword: install\n")
+        self.assertEqual(fired, ["planned"])
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("duplicate", out + err)
+        self.assertEqual(len(self.rules()), 1)

@@ -22,7 +22,7 @@ from . import __version__, env, globs, secrets, similar, store
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import IO, Dict, List, Optional, Sequence, Tuple, Union
+    from typing import IO, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 MAX_STDIN = 64 * 1024
 MAX_ITEMS = 20
@@ -379,12 +379,17 @@ def _safe(root: Path, found: List[similar.Candidate]) -> List[Tuple[similar.Cand
     return list(zip(found, sources, texts))
 
 
-def _recheck(root: Path, rule: store.Rule, ignore: Sequence[str] = ()) -> None:
-    """Under the write lock: refuse if another nsit run saved the same rule meanwhile."""
+def _recheck(rule: store.Rule, ignore: Sequence[str] = ()) -> Callable[[List[store.Rule]], None]:
+    """A store check: refuse if another nsit run saved the same rule meanwhile. The store
+    runs it on the files each write attempt replaces, without holding the lock."""
     skip = {i.lower() for i in ignore}
-    for other in store.load(root).rules:
-        if other.id.lower() not in skip and similar.is_duplicate(rule, other):
-            raise Refuse("nsit: not saved: %s, saved just now, is an exact duplicate of this rule." % other.id)
+
+    def check(rules: List[store.Rule]) -> None:
+        for other in rules:
+            if other.id.lower() not in skip and similar.is_duplicate(rule, other):
+                raise Refuse("nsit: not saved: %s, saved just now, is an exact duplicate of this rule." % other.id)
+
+    return check
 
 
 def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int:
@@ -396,9 +401,7 @@ def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int
     memory = store.load(root)
     distinct = _distinct(root, opts.get("distinct", []), memory)
     _screen(root, rule, memory, distinct)
-    with store._exclusive(root):  # re-entrant: store.add takes it again inside
-        _recheck(root, rule)
-        stored = store.add(root, rule._replace(distinct=distinct))
+    stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule))
     name = store.TEMPORARY if stored.kind == "temporary" else store.PERMANENT
     _write("nsit: saved %s in %s/%s." % (stored.id, store.MEMORY_REL, name))
     _warn_size(root, name)
@@ -431,9 +434,7 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         # the new rule gets a new ID: carry the old one's pairs, both directions, so they stay distinct
         distinct = tuple(dict.fromkeys(old.distinct + linked + _distinct(root, opts.get("distinct", []), memory)))
         _screen(root, rule, memory, (old.id,) + distinct, dup_ignore=(old.id,))
-        with store._exclusive(root):
-            _recheck(root, rule, ignore=(old.id,))
-            stored = store.replace(root, old.id, rule._replace(distinct=distinct))
+        stored = store.replace(root, old.id, rule._replace(distinct=distinct), check=_recheck(rule, (old.id,)))
         _write("nsit: replaced %s with %s; the old rule is in %s/%s." % (old.id, stored.id, store.MEMORY_REL,
                                                                           store.HISTORY))
         return 0

@@ -880,10 +880,16 @@ def _history_entry(view: _View, root: Path, name: str, block: _Block, rid: str, 
     return body + ended + nl
 
 
-def add(root: Union[str, Path], rule: Rule) -> Rule:
+def add(root: Union[str, Path], rule: Rule, check: Optional[Callable[[List[Rule]], None]] = None) -> Rule:
     """Store a new rule under a fresh ID, in temporary.md if it has until, else in
-    permanent.md. Returns it as stored. Raises Refused (nothing written)."""
+    permanent.md. Returns it as stored. Raises Refused (nothing written).
+
+    check(active rules) runs on each attempt, before the lock, and may raise to refuse.
+    An attempt whose files changed before the write is planned again, so check always
+    sees what the write will replace (a concurrent add of the same rule, say)."""
     def planner(view: _View, root: Path) -> _Plan:
+        if check is not None:
+            check(view.rules())
         name = _file_for(rule)
         rid, block, stored = _new_block(view, rule, root, name)
         return _Plan(rid, rid, [(name, _loads_once(_append(view.text[name], block, name), rid))], stored)
@@ -891,12 +897,15 @@ def add(root: Union[str, Path], rule: Rule) -> Rule:
     return _write(root, planner)
 
 
-def replace(root: Union[str, Path], old_id: str, rule: Rule, now: Optional[float] = None) -> Rule:
+def replace(root: Union[str, Path], old_id: str, rule: Rule, now: Optional[float] = None,
+            check: Optional[Callable[[List[Rule]], None]] = None) -> Rule:
     """Put a new rule where old_id was (in its file if both belong to the same one) and
-    move the old block to history. Returns the new rule. Raises Refused."""
+    move the old block to history. Returns the new rule. Raises Refused. check: as in add."""
     _valid_id(old_id)
     def planner(view: _View, root: Path) -> _Plan:
         name, block = view.find(old_id)
+        if check is not None:
+            check(view.rules())
         new_name = _file_for(rule)
         rid, new_block, stored = _new_block(view, rule, root, new_name)
         entry = _history_entry(view, root, name, block, old_id, "replaced by " + rid, rule.by or "user",
