@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 import random
 import string
+import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -204,6 +206,8 @@ class KeywordTest(SecretCase):
             '"""Token constants."""', '"bad toplevel token %r" % tt',
             'print("token: {0}".format(t))', "password: Optional[str] = None",
             '"on systems without the pwd module")', "token = self.config.api_token",
+            "SimpleXMLRPCDispatcher", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "if token == 'def':", "ERRORTOKEN = 58", "node_token = current_ast_node.type",
             "IPv6Address(42540766411282592856903984951653826560)",
             "self.password = credentials", "self.passwd = password_mgr",
             "pwd = (self.password.encode('utf-8') if x else y)",
@@ -298,6 +302,121 @@ class EnvFileTest(SecretCase):
         self.assertEqual(len(v.reasons), len(set(v.reasons)))
 
 
+class ReviewFindingsTest(SecretCase):
+    """Cases from the T02 review."""
+
+    def test_more_passwords_refused(self) -> None:
+        for text, value in (
+            ("PGPASSWORD=" + "letmein" + " psql", "letmein"),
+            ('password := "' + "hunter2" + '"', "hunter2"),
+            ("'password' => '" + "hunter2" + "',", "hunter2"),
+            ("PASSWORD=" + "Secret", "Secret"),
+            ("password: " + "SuperSecret", "SuperSecret"),
+            ("DB_PASSWORD=" + "correct.horse.battery", "correct.horse.battery"),
+            ("password: " + "Summer.Time", "Summer.Time"),
+            ("password: /" + "x7Hq9!kZ", "x7Hq9!kZ"),
+            ("password: <" + "Hx9", "Hx9"),
+            ("password: {}" + "hunter2", "hunter2"),
+            ("password: ${" + "hunter2", "hunter2"),
+            ("password: env(" + "hunter2", "hunter2"),
+            ("password: secrets." + "hunter2", "hunter2"),
+            ("the staging password is " + "Hunter", "Hunter"),
+        ):
+            with self.subTest(text=text):
+                self.assertSecret(text, value)
+
+    def test_random_tokens_without_mixed_case(self) -> None:
+        for alphabet in (string.ascii_lowercase + string.digits, string.ascii_uppercase + string.digits):
+            for _ in range(20):
+                value = rand(alphabet, 32)
+                if secrets._bits(value) < secrets.MIN_BITS:
+                    continue
+                with self.subTest(value=value):
+                    self.assertSecret("x " + value, value, "high-entropy string")
+
+    def test_prefixed_tokens(self) -> None:
+        for prefix in ("sk_live_", "glpat-", "hf_"):
+            value = prefix + rand(B62, 24)
+            with self.subTest(prefix=prefix):
+                self.assertSecret("x " + value, value, "high-entropy string")
+
+    def test_url_with_empty_user(self) -> None:
+        self.assertSecret("redis:" + "//:" + "Hx9kQ2mZ" + "@cache:6379", "Hx9kQ2mZ", "URL with a password")
+
+    def test_string_instead_of_list_fails(self) -> None:
+        self.assertEqual(secrets.check("password: letmein", None).status, "failed")  # type: ignore[arg-type]
+        self.assertEqual(secrets.check(b"x", None).status, "failed")  # type: ignore[arg-type]
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_unreadable_env_fails(self) -> None:
+        path = self.write_env(".env", b"API_TOKEN=orangejuice\n")
+        path.chmod(0)
+        try:
+            self.assertEqual(secrets.check(["orangejuice"], self.project).status, "failed")
+        finally:
+            path.chmod(0o600)
+
+    def test_oversized_env_fails(self) -> None:
+        self.write_env(".env", b"API_TOKEN=orangejuice\n" + b"#" * (secrets.ENV_MAX_READ + 1))
+        self.assertEqual(secrets.check(["orangejuice"], self.project).status, "failed")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_unreadable_subfolder_is_skipped(self) -> None:
+        """A database volume owned by another user must not make every check fail."""
+        folder = self.project / "data" / "db"
+        folder.mkdir(parents=True)
+        folder.chmod(0)
+        try:
+            self.assertClean("hello")
+        finally:
+            folder.chmod(0o700)
+
+    def test_dependency_pins_and_prose(self) -> None:
+        for text in (
+            "pin react@18", "pin @types/node to 20.x", "pnpm: pin pnpm@8.15.0",
+            "pin: ^18.2.0", 'pin: "18.2.0"', "Never commit the password: use the vault.",
+            "password: hashed with bcrypt", "password: min 8", "password: await bcrypt.hash(pw, 10)",
+            "const token = req.headers.authorization?.split(' ')[1]",
+            "password: '%(db_password)s'", "password: !vault |",
+            "password: <your password>", "token: ${{ secrets.NPM_TOKEN }}",
+        ):
+            with self.subTest(text=text):
+                self.assertClean(text)
+        self.assertSecret("pin: " + "1234", "1234", "PIN value")
+
+    def test_env_keys_that_are_not_secrets(self) -> None:
+        self.write_env(".env", b"\n".join([
+            b"AUTH_PROVIDER=github", b"TOKEN_TTL=3600", b"AUTH_URL=http://localhost:3000",
+            b"GOOGLE_APPLICATION_CREDENTIALS=./creds/sa.json", b"KEY_PREFIX=myapp",
+            b"API_KEY_HEADER=x-api-key", b"DB_PASSWORD_PROD=pw12", b"OTHER_A=abcdefghijk",
+            b"OTHER_B=bcdefghijklm", b'PRIVATE_KEY="firstline', b'secondline"',
+        ]) + b"\n")
+        for text in ("Use github for login", "tokens live 3600 seconds",
+                     "open http://localhost:3000 in the browser", "keep ./creds/sa.json out of git",
+                     "cache keys start with myapp", "send the x-api-key header", "abcdefghijk"):
+            with self.subTest(text=text):
+                self.assertClean(text)
+        self.assertSecret("use pw12", None, ".env key DB_PASSWORD_PROD")
+        self.assertSecret("bcdefghijklm", None, ".env key OTHER_B")
+        self.assertSecret("firstline", None, ".env key PRIVATE_KEY")
+
+    def test_skipped_env_names(self) -> None:
+        self.write_env(".env.sample", b"A_TOKEN=valueone\n")
+        self.write_env(".env.template", b"B_TOKEN=valuetwo\n")
+        self.write_env(".venv/.env", b"C_TOKEN=valuethree\n")
+        self.assertClean("valueone valuetwo valuethree")
+
+    def test_large_inputs_are_fast(self) -> None:
+        self.write_env(".env", "".join("K%d_TOKEN=value%dzz\n" % (i, i) for i in range(1000)).encode())
+        cases = (
+            "a." * 100000, "a-" * 100000, "".join("password: Hx%d!\n" % i for i in range(60000)),
+            " ".join(rand(B62, 40) for _ in range(20000)),
+        )
+        for text in cases:
+            start = time.monotonic()
+            secrets.check([text], self.project)
+            self.assertLess(time.monotonic() - start, 3.0, text[:20])
+
+
 if __name__ == "__main__":
-    import unittest
     unittest.main()
