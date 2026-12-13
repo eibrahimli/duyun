@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from typing import Any, FrozenSet, List, Optional, Pattern, Tuple, Union
+    from typing import Any, FrozenSet, List, Optional, Pattern, Set, Tuple, Union
 
 Part = namedtuple("Part", "words joiner folder needs")
 Part.__doc__ = ("words: unquoted words, the executable's file name first; joiner: &&, ||, ;, | "
@@ -272,7 +272,7 @@ class _Cmd:
 
 
 class _Group:
-    __slots__ = ("subshell", "body", "depth", "subs", "bg")
+    __slots__ = ("subshell", "body", "depth", "subs", "bg", "neg")
 
     def __init__(self, subshell: bool, body: List[Tuple[Optional[str], Any]], depth: int) -> None:
         self.subshell = subshell
@@ -280,6 +280,7 @@ class _Group:
         self.depth = depth
         self.subs = []  # type: List[Tuple[Any, int]]
         self.bg = False
+        self.neg = False  # preceded by !
 
 
 class _Parser:
@@ -375,16 +376,20 @@ class _Parser:
             elif c == "(":
                 if not _group_may_start(toks) or group is not None or depth >= MAX_DEPTH:
                     raise _Fail
+                neg = _negated(toks)
                 del toks[:]
                 self.i += 1
                 group = _Group(True, self.seq(depth + 1, ")"), depth + 1)
+                group.neg = neg
             elif (c == "{" and _group_may_start(toks) and group is None
                   and nxt in (" ", "\t", "\n")):
                 if depth >= MAX_DEPTH:
                     raise _Fail
+                neg = _negated(toks)
                 del toks[:]
                 self.i += 1
                 group = _Group(False, self.seq(depth + 1, "}"), depth + 1)
+                group.neg = neg
             elif (c == "}" and end == "}" and not toks and group is None
                   and (nxt == "" or nxt in _BREAK)):
                 self.i += 1
@@ -751,36 +756,43 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
     command did. ``base`` holds the parts that succeeded whenever ``seq`` runs.
 
     A cd counts for what follows it, except inside a pipeline, a ( … ) subshell or a
-    background (&) chain, where it lasts until that ends. A part after || runs where the
-    chain started, since what came before it failed."""
+    background (&) chain, where it lasts until that ends. A part after || runs where an
+    earlier command of the chain failed: that folder if they all agree, else None."""
     chain = ("&&", "||", "|")
-    saved = start_folder = folder
+    saved = folder
     start = ok = before = pipe_needs = base
-    pipe_join = None  # type: Optional[str]
+    pipe_join, pipe_here, pipe_neg = None, folder, False  # type: Optional[str], Optional[str], bool
+    fails = set()  # type: Set[Optional[str]]  # where each earlier pipeline of the chain could fail
     for k, (joiner, item) in enumerate(seq):
         nxt = seq[k + 1][0] if k + 1 < len(seq) else None
         piped = joiner == "|" or nxt == "|"
         if joiner not in chain:
-            start, start_folder = base, folder
+            start, fails = base, set()
             if item.bg:
                 saved = folder
         if joiner == "|":
-            needs = pipe_needs
+            needs, here = pipe_needs, pipe_here
         else:
             pipe_join, before = joiner, ok
             needs = pipe_needs = ok if joiner == "&&" else start if joiner == "||" else base
-        here = start_folder if joiner == "||" else folder
+            if joiner == "||":
+                here = pipe_here = next(iter(fails)) if len(fails) == 1 else None
+            else:
+                here = pipe_here = folder
+            pipe_neg = item.neg if isinstance(item, _Group) else _negated(item.tokens)
         if isinstance(item, _Group):
             first = len(out)
             after, own = _flatten(item.body, item.depth, here, needs, out, later)
             if len(out) > first:
                 out[first] = out[first]._replace(joiner=joiner)
             later.extend((sub, d, here, needs) for sub, d in item.subs)
-            if not (item.subshell or piped) and after != here:
+            moved = not (item.subshell or piped) and after != here
+            if moved:
                 folder = None if joiner == "||" else after
+            fail_here = None if moved else here
         else:
             words = _words(item.tokens)
-            own = needs if _negated(item.tokens) else needs | {len(out)}
+            own = needs | {len(out)}
             out.append(Part(words, joiner, here, tuple(sorted(needs))))
             later.extend((sub, d, here, needs) for sub, d in item.subs)
             script = _inline_script(words)
@@ -788,9 +800,14 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
                 later.append((_Parser(script).parse(depth + 1), depth + 1, here, needs))
             if words and words[0] in ("cd", "pushd") and not piped:
                 folder = None if joiner == "||" else _cd(here, words[1:])
+            fail_here = here
+        if pipe_neg:
+            own = needs
         ok = before & own if pipe_join == "||" else own
+        if nxt != "|":
+            fails.add(pipe_here if piped else fail_here)
         if item.bg and nxt not in chain:
-            folder = saved
+            folder, ok = saved, start  # a background chain returns at once, with status 0
     return folder, ok
 
 

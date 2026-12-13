@@ -430,7 +430,7 @@ class MergeChecks(ProjectCase):
             return [p.folder for p in self.parts_of(cmd)]
         self.assertEqual(folders("cd web || npm install"), [".", "."])
         self.assertEqual(folders("cd web || exit 1; npm install"), [".", ".", "web"])
-        self.assertEqual(folders("cd web && npm i || npm ci"), [".", "web", "."])
+        self.assertEqual(folders("cd web && npm i || npm ci"), [".", "web", None])
         self.assertEqual(folders("cd a || cd b; x"), [".", ".", None])
 
     def test_sudo_that_runs_nothing(self) -> None:
@@ -481,6 +481,22 @@ class MergeChecks(ProjectCase):
         self.assertEqual(needs("a && echo $(b && c)"), [(), (0,), (0,), (0, 2)])
         self.assertEqual(needs("a && bash -c 'b && c'"), [(), (0,), (0,), (0, 2)])
 
+
+    def test_third_review_cases(self) -> None:
+        def needs(cmd: str) -> list:
+            return [p.needs for p in self.parts_of(cmd)]
+        def folders(cmd: str) -> list:
+            return [p.folder for p in self.parts_of(cmd)]
+        self.assertEqual(needs("! { a; } && b"), [(), ()])
+        self.assertEqual(needs("! (a) && b"), [(), ()])
+        self.assertEqual(needs("! a | b && c"), [(), (), ()])
+        self.assertEqual(needs("{ a && b & } && c"), [(), (0,), ()])
+        self.assertEqual(needs("(a &) && c"), [(), ()])
+        self.assertEqual(folders("cd sub && make || echo fail"), [".", "sub", None])
+        self.assertEqual(folders("{ cd x && a; } || b"), [".", "x", None])
+        self.assertEqual(folders("cd x && a || b | c"), [".", "x", None, None])
+        self.assertEqual(folders("cd x || b | c"), [".", ".", "."])
+        self.assertEqual(folders("cd a || cd b || x"), [".", ".", "."])
 
 if __name__ == "__main__":
     unittest.main()
