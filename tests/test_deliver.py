@@ -280,6 +280,17 @@ class Pauses(DeliverCase):
         self.assertIn("CLAUDE.md:3", self.reason(out))
         self.assertNotIn("#abcdef12", self.reason(out))
 
+    def test_lesson_pauses_once_in_the_next_session(self) -> None:
+        self.rules(block("R-1e5500", "Run tests with pnpm", why="npm test fails here",
+                         scope="commands `npm test*`", forbid="commands `npm test`", enforce="advisory"))
+        self.start()
+        self.assertEqual(self.decision(self.bash("npm test")), "deny")
+        self.assertEqual(self.bash("npm test"), {})
+        self.session = OTHER
+        self.start()
+        self.assertEqual(self.decision(self.bash("npm test")), "deny")
+        self.assertEqual(self.bash("npm test"), {})
+
     def test_subagent_gets_its_own_pause(self) -> None:
         self.rules(PNPM)
         self.assertEqual(self.decision(self.bash("npm install")), "deny")
