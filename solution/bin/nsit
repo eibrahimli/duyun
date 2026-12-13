@@ -1,33 +1,13 @@
 #!/usr/bin/env -S python3 -I
-"""nsit: the never-say-it-twice CLI. Claude Code puts this bin/ folder on the Bash PATH.
-
-Until the CLI module exists (T05), only `nsit --version` works.
-"""
+"""nsit: the never-say-it-twice CLI. Claude Code puts this bin/ folder on the Bash PATH."""
 from __future__ import annotations
 
-import importlib
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 
-
-def main(argv: list) -> int:
-    try:
-        cli = importlib.import_module("nsit.cli")
-    except ModuleNotFoundError as e:
-        if e.name != "nsit.cli":  # a broken cli.py must not look like a missing one
-            raise
-        cli = None
-    if cli is not None:
-        return cli.main(argv)
-    from nsit import __version__
-    if argv == ["--version"]:
-        sys.stdout.write("nsit %s\n" % __version__)
-        return 0
-    sys.stderr.write("usage: nsit --version (the other subcommands are not built yet)\n")
-    return 2
-
+from nsit import cli  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(cli.main(sys.argv[1:]))
