@@ -353,6 +353,10 @@ class LintBeforeCommit(DeliverCase):
         self.edited()
         self.assertFalse(self.paused("if make lint; then git commit -m x; fi"))
 
+    def test_lint_in_while_condition(self) -> None:
+        self.edited()
+        self.assertFalse(self.paused("while make lint; do git commit -m x; break; done"))
+
     def test_lint_before_semicolon_pauses(self) -> None:
         self.edited()
         self.assertTrue(self.paused("make lint; git commit -m x"))
