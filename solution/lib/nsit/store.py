@@ -56,8 +56,10 @@ _rng = random.SystemRandom()
 
 
 class Refused(Exception):
-    """Nothing was written. ``notice`` says why without quoting rule text; ``status`` is
-    secret or failed for the secret check, refused otherwise."""
+    """``notice`` says why without quoting rule text. ``status``: secret or failed for the
+    secret check, refused otherwise; nothing was written in those cases. interrupted: a
+    person changed a file between two replacements, so part of the write is done and the
+    rest is left to recovery (finished, or stopped with a notice, by the next run)."""
 
     def __init__(self, notice: str, status: str = "refused") -> None:
         super().__init__(notice)
@@ -76,7 +78,8 @@ _HEAD = re.compile(r"##[ \t]+(.*?)[ \t]*\Z")
 _FIELD = re.compile(r"[ \t]*[-*+][ \t]+([A-Za-z][A-Za-z_-]{0,30})[ \t]*:(.*)\Z")
 _ITEM = re.compile(r"[ \t]*[-*+][ \t]")
 _CONT = re.compile(r"[ \t]+\S")
-_FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
+_FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})")
+_STOP = re.compile(r"[ \t]*(?:#{1,6}(?:[ \t]|\Z)|`{3,}|~{3,})")  # a heading or a fence ends a block
 _CONFLICT = re.compile(r"(?:<{7}|>{7})(?:[ \t]|\Z)")
 _ANY_ID = re.compile(r"R-[0-9A-Za-z]{1,64}\Z")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
@@ -86,6 +89,7 @@ _PLAIN = re.compile(r"[^\s,;`]+(?: [^\s,;`]+)*\Z")
 _KEY = re.compile(r"[a-z][a-z_]{0,30}\Z")
 _ONE_LINE = re.compile(r"[\x00-\x1f\x7f  ]+")
 KNOWN = frozenset("why scope forbid requires enforce by refs until source distinct ended".split())
+_RULE_KEYS = frozenset("why scope forbid requires until".split())  # make a heading without an ID a rule
 _NOT_SETTABLE = frozenset({"id", "title", "ended"})
 
 # start/end: character offsets of the block (end after its last line's newline);
@@ -108,19 +112,21 @@ def _lines(text: str) -> List[Tuple[int, int, str]]:
 
 
 def _parse(text: str) -> Tuple[List[_Block], bool]:
-    """Rule blocks (IDs not yet derived) and whether the text has conflict markers."""
+    """Rule blocks (IDs not yet derived) and whether the text has conflict markers.
+
+    A block is a level-2 heading and the field lines after it. Blank lines between the
+    heading and the first field, or between fields, belong to it when a known field
+    follows; a line that continues a field may be indented or not. A heading, a fence or
+    a conflict marker ends the block."""
     lines = _lines(text)
     blocks = []
-    conflict = False
+    conflict = any(_CONFLICT.match(c) for _s, _e, c in lines)
     fence = None  # type: Optional[str]
     i = 0
     while i < len(lines):
         content = lines[i][2]
-        if _CONFLICT.match(content):
-            conflict = True
         if fence is not None:
-            if content.strip() and content.strip().strip(fence[0]) == "" and len(content.strip()) >= len(fence) \
-                    and len(content) - len(content.lstrip()) <= 3:
+            if _closes(content, fence):
                 fence = None
             i += 1
             continue
@@ -134,13 +140,31 @@ def _parse(text: str) -> Tuple[List[_Block], bool]:
         if not head and not plain:
             i += 1
             continue
+        last = i
         j = i + 1
-        while j < len(lines) and lines[j][2].strip() and (_ITEM.match(lines[j][2]) or _CONT.match(lines[j][2])):
-            if _CONFLICT.match(lines[j][2]):
-                conflict = True
-            j += 1
+        while j < len(lines):
+            c = lines[j][2]
+            if not c.strip():
+                k = j + 1
+                while k < len(lines) and not lines[k][2].strip():
+                    k += 1
+                f = _FIELD.match(lines[k][2]) if k < len(lines) else None
+                if f and f.group(1).lower() in KNOWN:
+                    j = k
+                    continue
+                break
+            if _STOP.match(c) or _CONFLICT.match(c) or c == "=======":
+                break
+            if _ITEM.match(c) or _CONT.match(c) or (last == j - 1 and last > i):
+                last = j
+                j += 1
+                continue
+            break
+        block_lines = lines[i:last + 1]
         fields = []  # type: List[List[str]]
-        for _s, _e, line in lines[i + 1:j]:
+        for _s, _e, line in block_lines[1:]:
+            if not line.strip():
+                continue
             f = _FIELD.match(line)
             if f:
                 fields.append([f.group(1).lower(), f.group(2).strip()])
@@ -150,13 +174,18 @@ def _parse(text: str) -> Tuple[List[_Block], bool]:
             rid, title = head.group(1), (head.group(2) or "").strip()
         else:
             rid, title = None, plain.group(1)
-        if rid is not None or any(k in KNOWN for k, _ in fields):
-            blocks.append(_Block(lines[i][0], lines[j - 1][1], lines[i:j], rid, rid is None, title,
+        if rid is not None or any(k in _RULE_KEYS for k, _ in fields):
+            blocks.append(_Block(lines[i][0], lines[last][1], block_lines, rid, rid is None, title,
                                  [tuple(f) for f in fields]))
-            i = j
+            i = last + 1
         else:
             i += 1
     return blocks, conflict
+
+
+def _closes(content: str, fence: str) -> bool:
+    s = content.strip()
+    return len(s) >= len(fence) and s.strip(fence[0]) == ""
 
 
 def _code(s: str) -> str:
@@ -453,14 +482,15 @@ class _View:
                         n += 1
                     rid = "R-" + digest[:n]
                     taken.add(rid.lower())
-                self.where.setdefault(rid, []).append((name, b))
+                self.where.setdefault(rid.lower(), []).append((name, b))
                 self.blocks.setdefault(name, []).append((rid, b))
         self.taken = taken
         self.duplicates = set()  # type: Set[str]
-        for rid, places in self.where.items():
+        for key, places in self.where.items():
             active = [n for n, _ in places if n != HISTORY]
             if len(active) > 1 or (active and len(active) < len(places)):
-                self.duplicates.add(rid)
+                self.duplicates.add(key)
+                rid = next(rid for name, blocks in self.blocks.items() for rid, b in blocks if b is places[0][1])
                 self.notices.append(
                     "nsit: rule ID %s appears more than once (%s). Remove or renumber one copy; until then nsit "
                     "won't change that rule." % (rid, ", ".join(n for n, _ in places)))
@@ -471,12 +501,12 @@ class _View:
     def find(self, rid: str) -> Tuple[str, _Block]:
         if not self.writable:
             raise Refused(" ".join(self.notices) or "nsit: the memory files can't be written now.")
-        if rid in self.duplicates:
+        if rid.lower() in self.duplicates:
             raise Refused("nsit: rule ID %s appears more than once in the memory files. A person needs to remove "
                           "or renumber one copy first; nothing was changed." % rid)
-        places = [(n, b) for n, b in self.where.get(rid, []) if n != HISTORY]
+        places = [(n, b) for n, b in self.where.get(rid.lower(), []) if n != HISTORY]
         if not places:
-            if rid in self.where:
+            if rid.lower() in self.where:
                 raise Refused("nsit: rule %s has already ended; nothing was changed." % rid)
             raise Refused("nsit: there is no rule %s; nothing was changed." % rid)
         return places[0]
@@ -573,12 +603,22 @@ def _cleanup(sd: Path) -> None:
     if record is not None:
         for _t, _b, _a, prepared in _steps(record, sd) or []:
             keep.add(prepared.name)
-    for entry in os.scandir(str(sd)):
-        if entry.name.startswith(env.TMP_PREFIX) and entry.name not in keep:
-            try:
-                os.unlink(entry.path)
-            except FileNotFoundError:
-                pass
+    with os.scandir(str(sd)) as entries:
+        names = [e.name for e in entries if e.name.startswith(env.TMP_PREFIX) and e.name not in keep]
+    for name in names:
+        try:
+            os.unlink(str(sd / name))
+        except FileNotFoundError:
+            pass
+
+
+def _recover_if_needed(root: Path, sd: Optional[Path] = None) -> None:
+    """Finish or drop a crashed write before reading or planning, unless this process
+    already holds the lock (then the outermost holder does it)."""
+    sd = sd or env._state_dir(root, create=False)
+    if sd is not None and env._dir_key(sd) not in env._held and (_has_tmp(sd) or _pending_unlocked(sd)):
+        with _exclusive(root):
+            pass
 
 
 def _pending_unlocked(sd: Path) -> bool:
@@ -592,7 +632,8 @@ def _pending_unlocked(sd: Path) -> bool:
 
 def _has_tmp(sd: Path) -> bool:
     try:
-        return any(e.name.startswith(env.TMP_PREFIX) for e in os.scandir(str(sd)))
+        with os.scandir(str(sd)) as entries:
+            return any(e.name.startswith(env.TMP_PREFIX) for e in entries)
     except OSError:
         return False
 
@@ -618,9 +659,7 @@ def _load(root: Path) -> Memory:
     if sd is None:
         view = _tolerant_view(mdir, None)
         return Memory(view.rules(), view.writable, view.notices)
-    if env._dir_key(sd) not in env._held and (_has_tmp(sd) or _pending_unlocked(sd)):
-        with _exclusive(root):  # a crashed write: finish or drop it now
-            pass
+    _recover_if_needed(root, sd)
     with env._lock(sd, exclusive=False):
         view = _tolerant_view(mdir, sd)
     return Memory(view.rules(), view.writable, view.notices)
@@ -645,10 +684,18 @@ def _tolerant_view(mdir: Path, sd: Optional[Path]) -> _View:
             state = {}
         record = state.get(PENDING)
         steps = _steps(record, sd) if isinstance(record, dict) else None
+        overlay = {}
         for target, before, after, prepared in steps or []:
-            if target.parent == mdir and target.name in FILES and writable \
-                    and _hash(raw[target.name]) == before and _hash_target(prepared) == after:
-                raw[target.name] = _read(prepared, "")
+            now = _hash(raw[target.name]) if target.parent == mdir and target.name in FILES else _hash_target(target)
+            if now == after:
+                continue
+            if now == before and _hash_target(prepared) == after and target.parent == mdir and writable:
+                overlay[target.name] = prepared
+            else:  # a person changed a target: recovery will stop, so read the files as they are
+                overlay = {}
+                break
+        for name, prepared in overlay.items():
+            raw[name] = _read(prepared, "")
         stopped = [x for x in state.get(STOPPED, []) if isinstance(x, str)]
     for rid in stopped:
         notices.append("nsit: an interrupted change to rule %s was stopped because a memory file changed "
@@ -695,9 +742,15 @@ def _check(texts: List[str], root: Path) -> secrets.Verdict:
     return verdict
 
 
+def _valid_id(rule_id: Any) -> None:
+    if not isinstance(rule_id, str) or not _ANY_ID.match(rule_id):
+        raise ValueError("refused: not a rule ID")
+
+
 def _write(root: Union[str, Path], planner: Callable[[_View, Path], _Plan]) -> Any:
     root = Path(root)
     try:
+        _recover_if_needed(root)
         for _ in range(RETRIES):
             mdir = _memory_dir(root)
             raw = _snapshot(mdir) if mdir is not None else {n: None for n in FILES}
@@ -720,6 +773,9 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
         mdir = sd.parent
         if _snapshot(mdir) != raw:
             return False
+        if _pending(sd) is not None:  # only when an outer holder skipped recovery
+            raise Refused("nsit: an earlier save was interrupted and is not finished yet; nothing was saved. "
+                          "Try again once the current nsit run is done.")
         if plan.new_id and plan.new_id.lower() in _state_ids(root):
             return False
         steps = []
@@ -729,6 +785,7 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
             tmp = sd / (env.TMP_PREFIX + os.urandom(8).hex())
             prepared.append(tmp)
             _write_new(tmp, data, mdir / name)
+            _checkpoint("prepared_file")
             steps.append({"target_path": name, "before_hash": _hash(raw[name]), "after_hash": _hash(data),
                           "prepared_path": tmp.name})
         _checkpoint("prepared")
@@ -747,7 +804,7 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
                             pass
                     return False
                 raise Refused("nsit: a memory file changed while saving. The save stays recorded and is finished, "
-                              "or stopped with a notice, by the next nsit run.")
+                              "or stopped with a notice, by the next nsit run.", status="interrupted")
             os.replace(str(sd / step["prepared_path"]), str(target))
             _checkpoint("replaced")
         _checkpoint("before_clear")
@@ -815,6 +872,7 @@ def add(root: Union[str, Path], rule: Rule) -> Rule:
 def replace(root: Union[str, Path], old_id: str, rule: Rule, now: Optional[float] = None) -> Rule:
     """Put a new rule where old_id was (in its file if both belong to the same one) and
     move the old block to history. Returns the new rule. Raises Refused."""
+    _valid_id(old_id)
     def planner(view: _View, root: Path) -> _Plan:
         name, block = view.find(old_id)
         new_name = _file_for(rule)
@@ -841,6 +899,7 @@ def end(root: Union[str, Path], rule_id: str, reason: str, by: str, evidence: Op
     evidence. If that text holds a secret, history gets only the ID and a line saying
     the text was withheld. keep_text=False keeps only the ID and the reason line.
     Raises Refused (nothing written), also when the secret check fails."""
+    _valid_id(rule_id)
     def planner(view: _View, root: Path) -> _Plan:
         name, block = view.find(rule_id)
         entry = _history_entry(view, root, name, block, rule_id, reason, by, evidence, keep_text, now)
@@ -853,7 +912,8 @@ def end(root: Union[str, Path], rule_id: str, reason: str, by: str, evidence: Op
 def set_field(root: Union[str, Path], rule_id: str, key: str, value: Any) -> Rule:
     """Set one `- key: value` line of a rule, keeping every other line as written.
     value is text, a list (requires, refs, distinct), or a Scope (scope, forbid).
-    A hand-written rule gets its derived ID written into its heading. Returns the rule."""
+    A hand-written rule keeps its heading (and so its derived ID). Returns the rule."""
+    _valid_id(rule_id)
     if not isinstance(key, str) or not _KEY.match(key) or key in _NOT_SETTABLE:
         raise ValueError("refused: field %r can't be set" % (key if isinstance(key, str) else type(key).__name__))
     rendered = _render_value(key, value)
@@ -873,10 +933,10 @@ def set_field(root: Union[str, Path], rule_id: str, key: str, value: Any) -> Rul
         for k, (_s, e, content) in enumerate(block.lines):
             ending = text[_s:e][len(content):] or nl
             if k == 0:
-                out.append(("## %s: %s" % (rule_id, block.title) if block.derived else content) + ending)
+                out.append(content + ending)
                 continue
             f = _FIELD.match(content)
-            if skipping and not f and not _ITEM.match(content):
+            if skipping and content.strip() and not f and not _ITEM.match(content):
                 continue  # a continuation of the line being replaced
             skipping = False
             if f and f.group(1).lower() == key and not replaced:

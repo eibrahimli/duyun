@@ -235,6 +235,69 @@ class LoadTests(StoreCase):
         self.assertEqual(sorted(os.listdir(str(real))), ["permanent.md"])
 
 
+class HandEditTests(StoreCase):
+    """Formatting a person or a Markdown formatter may produce (RF1)."""
+
+    def test_blank_line_after_the_heading_keeps_the_fields(self) -> None:
+        self.write("permanent.md", b"## R-aaaaaa: Use pnpm\n\n- why: lockfile\n- forbid: commands `npm *`\n"
+                                   b"- enforce: block\n\nAfter the rule.\n")
+        r = store.load(self.project).rules[0]
+        self.assertEqual((r.why, r.forbid.commands, r.enforce), ("lockfile", ("npm *",), "block"))
+        store.end(self.project, "R-aaaaaa", "done", "Ana", now=NOW)
+        self.assertEqual(self.read("permanent.md"), b"After the rule.\n")
+        self.assertIn(b"- enforce: block\n- ended:", self.read("history.md"))
+
+    def test_blank_line_after_a_hand_written_heading(self) -> None:
+        self.write("permanent.md", b"## Keep handlers thin\n\n- why: logic in services\n")
+        self.assertEqual([r.why for r in store.load(self.project).rules], ["logic in services"])
+
+    def test_wrapped_line_without_indent(self) -> None:
+        self.write("permanent.md", b"## R-aaaaaa: Use pnpm\n- why: long text\ncontinues here\n"
+                                   b"- scope: commands `npm *`\n\nTail.\n")
+        r = store.load(self.project).rules[0]
+        self.assertEqual((r.why, r.scope.commands), ("long text continues here", ("npm *",)))
+        store.end(self.project, "R-aaaaaa", "done", "Ana", now=NOW)
+        self.assertEqual(self.read("permanent.md"), b"Tail.\n")
+
+    def test_a_plain_list_after_a_blank_line_is_not_part_of_the_rule(self) -> None:
+        self.write("permanent.md", b"## R-aaaaaa: Use pnpm\n- why: lockfile\n\n- a note of mine\n")
+        store.end(self.project, "R-aaaaaa", "done", "Ana", now=NOW)
+        self.assertEqual(self.read("permanent.md"), b"- a note of mine\n")
+
+    def test_fence_inside_a_block_hides_its_headings(self) -> None:
+        self.write("permanent.md", b"## R-aaaaaa: Use pnpm\n- why: see\n  ```\n## R-bbbbbb: example\n"
+                                   b"- why: in the fence\n  ```\n")
+        self.assertEqual(self.ids(store.load(self.project)), ["R-aaaaaa"])
+
+    def test_ids_differing_only_in_case_are_duplicates(self) -> None:
+        self.write("permanent.md", b"## R-ABCDEF: One\n- why: a\n\n## R-abcdef: Two\n- why: b\n")
+        m = store.load(self.project)
+        self.assertEqual(len(m.notices), 1)
+        self.assertRefused(store.end, self.project, "R-abcdef", "done", "Ana")
+
+    def test_a_note_with_only_a_by_line_is_not_a_rule(self) -> None:
+        self.write("permanent.md", b"## Release notes\n- by: Friday we ship\n")
+        self.assertEqual(store.load(self.project).rules, [])
+
+    def test_crlf_rule_ended_into_lf_history(self) -> None:
+        self.copy_fixtures()
+        crlf = self.read("permanent.md").replace(b"\n", b"\r\n")
+        self.write("permanent.md", crlf)
+        hist = self.read("history.md")
+        store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        tail = self.read("history.md")[len(hist):]
+        self.assertNotIn(b"\r", tail)
+        self.assertIn(b"## R-3f2a9c: Use pnpm, not npm\n- why:", tail)
+        start = crlf.index(b"## R-3f2a9c")
+        self.assertEqual(self.read("permanent.md"), crlf[:start] + crlf[crlf.index(b"##   Keep"):])
+
+    def test_rule_ids_are_checked(self) -> None:
+        self.copy_fixtures()
+        for bad in ("not an id", "R-3f2a9c\nleak", ""):
+            with self.assertRaises(ValueError):
+                store.end(self.project, bad, "done", "Ana")
+
+
 # ---------------------------------------------------------------- writing
 
 
@@ -304,16 +367,15 @@ class WriteTests(StoreCase):
         self.assertIn(b"- note: added in the retro, unknown keys stay\n- distinct: R-3f2a9c\n", after)
         self.assertEqual(store.load(self.project).rules[0].enforce, "block")
 
-    def test_set_field_on_a_hand_written_rule_writes_its_id(self) -> None:
+    def test_set_field_on_a_hand_written_rule_keeps_its_heading(self) -> None:
         self.copy_fixtures()
         rid = derived("Keep the API handlers thin")
-        before = self.read("permanent.md")
+        before = self.read("permanent.md").decode()
         store.set_field(self.project, rid, "enforce", "block")
         after = self.read("permanent.md").decode()
-        self.assertIn("## %s: Keep the API handlers thin\n" % rid, after)
-        self.assertIn("  - a hand note, indented\n- enforce: block\n", after)
+        self.assertEqual(after, before.replace("  - a hand note, indented\n",
+                                               "  - a hand note, indented\n- enforce: block\n"))
         self.assertEqual(self.ids(store.load(self.project))[1], rid)
-        self.assertEqual(before.count(b"\n") + 1, after.count("\n"))
 
     def test_set_field_refuses_bad_keys_and_values(self) -> None:
         self.copy_fixtures()
@@ -367,6 +429,10 @@ class WriteTests(StoreCase):
         self.assertTrue(after.startswith(perm[:perm.index(b"## R-3f2a9c")].decode()))
         self.assertTrue(self.read("history.md").decode().endswith("reason: replaced by %s\n" % new.id))
         self.assertEqual(self.ids(store.load(self.project)).count(new.id), 1)
+        start = perm.index(b"## R-3f2a9c")
+        stop = perm.index(b"\n\n", start) + 1
+        block = after.encode()[start:after.encode().index(b"\n\n", start) + 1]
+        self.assertEqual(after.encode(), perm[:start] + block + perm[stop:])
 
     def test_replace_into_the_other_file(self) -> None:
         self.copy_fixtures()
@@ -591,6 +657,85 @@ class CrashTests(StoreCase):
                 self.finish()
                 self.assertEqual(self.where("R-3f2a9c"), ["history.md"])
                 self.assertEqual(self.where(new_id), ["temporary.md"])
+
+    def test_replace_interrupted_at_other_steps(self) -> None:
+        for stage, nth, done in (("prepared_file", 1, False), ("prepared_file", 2, False), ("recorded", 1, True),
+                                 ("before_clear", 1, True)):
+            with self.subTest(stage=stage, nth=nth):
+                shutil.rmtree(str(self.mem), ignore_errors=True)
+                self.copy_fixtures()
+                with self.kill_at(stage, nth), mock.patch.object(store, "_rng", random.Random(1)), \
+                        self.assertRaises(_Kill):
+                    store.replace(self.project, "R-3f2a9c", self.rule(until="date 2027-01-01"), now=NOW)
+                new_id = "R-%06x" % random.Random(1).getrandbits(24)
+                seen = self.read_meanwhile()
+                self.assertEqual((seen.count("R-3f2a9c"), seen.count(new_id)), (0, 1) if done else (1, 0))
+                self.finish()
+                self.assertEqual(self.where("R-3f2a9c"), ["history.md"] if done else ["permanent.md"])
+                self.assertEqual(self.where(new_id), ["temporary.md"] if done else [])
+
+    def test_retrying_the_same_operation_finishes_the_crashed_one_first(self) -> None:
+        self.copy_fixtures()
+        with self.kill_at("replaced", 1), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        err = self.assertRefused(store.end, self.project, "R-3f2a9c", "done", "Ana")
+        self.assertIn("already ended", err.notice)
+        self.assertEqual(self.where("R-3f2a9c"), ["history.md"])
+        self.assertEqual(self.tmp_files(), [])
+
+    def test_a_write_under_a_held_lock_never_overwrites_a_pending_record(self) -> None:
+        self.copy_fixtures()
+        with self.kill_at("replaced", 1), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        before = self.hashes()
+        with env._lock(self.mem / ".state", exclusive=True):
+            self.assertRefused(store.add, self.project, self.rule())
+        self.assertEqual(self.hashes(), before)
+        self.finish()
+        self.assertEqual(self.where("R-3f2a9c"), ["history.md"])
+
+    def test_hand_edit_after_the_lock_is_taken_retries(self) -> None:
+        self.copy_fixtures()
+        edit = b"\nTyped while nsit held the lock.\n"
+        done = []
+
+        def meddle(stage: str) -> None:
+            if stage == "recorded" and not done:
+                done.append(stage)
+                with open(str(self.mem / "history.md"), "ab") as f:
+                    f.write(edit)
+
+        with mock.patch.object(store, "_checkpoint", meddle):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        hist = self.read("history.md")
+        self.assertIn(edit, hist)
+        self.assertLess(hist.index(edit), hist.index(b"## R-3f2a9c"))
+        self.assertEqual(self.where("R-3f2a9c"), ["history.md"])
+        self.finish()
+
+    def test_hand_edit_between_replacements_leaves_it_to_recovery(self) -> None:
+        self.copy_fixtures()
+        edit = b"\nTyped between two replacements.\n"
+
+        def meddle(stage: str) -> None:
+            if stage == "replaced":
+                with open(str(self.mem / "permanent.md"), "ab") as f:
+                    f.write(edit)
+
+        with mock.patch.object(store, "_checkpoint", meddle):
+            err = self.assertRefused(store.end, self.project, "R-3f2a9c", "done", "Ana", now=NOW,
+                                     status="interrupted")
+        self.assertIn("changed while saving", err.notice)
+        m = self.finish()
+        self.assertTrue(self.read("permanent.md").endswith(edit))
+        self.assertTrue(any("interrupted" in n for n in m.notices))
+
+    def test_reader_ignores_a_record_whose_target_a_person_changed(self) -> None:
+        self.copy_fixtures()
+        with self.kill_at("recorded", 1), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        self.write("history.md", self.read("history.md") + b"\nEdited.\n")
+        self.assertEqual(self.read_meanwhile().count("R-3f2a9c"), 1)
 
     def test_interrupted_recovery_finishes_next_time(self) -> None:
         self.copy_fixtures()
