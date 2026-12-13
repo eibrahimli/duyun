@@ -53,7 +53,7 @@ class CliCase(ProjectCase):
                 for f in files:
                     p = os.path.join(dirpath, f)
                     if f != "lock":
-                        out[p] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+                        out[p] = hashlib.sha256(Path(p).read_bytes()).hexdigest()
         return out
 
     def read(self, name: str) -> str:
@@ -481,9 +481,17 @@ class ReviewRegressionTests(CliCase):
 
     def test_file_line_must_stay_an_instruction_file(self) -> None:
         (self.project / "README.md").write_text("- private readme line here\n", encoding="utf-8")
+        self.check_targets()
+
+    def test_file_line_must_stay_an_instruction_file_in_git(self) -> None:
+        self.init_repo()
+        self.check_targets()
+
+    def check_targets(self) -> None:
+        (self.project / "README.md").write_text("- private readme line here\n", encoding="utf-8")
         (self.project / ".claude" / "rules").mkdir(parents=True)
-        os.symlink("../../.env", str(self.project / ".claude" / "rules" / "x.md"))
-        (self.project / ".env").write_text("API_TOKEN_NAME=please keep this one\n", encoding="utf-8")
+        os.symlink("../../notes.txt", str(self.project / ".claude" / "rules" / "x.md"))
+        (self.project / "notes.txt").write_text("- please keep this one quiet\n", encoding="utf-8")
         before = self.hashes()
         for target in (".claude/rules/../../README.md:1", "/etc/CLAUDE.md:1", ".claude/rules/x.md:1"):
             with self.subTest(target=target):
@@ -491,7 +499,25 @@ class ReviewRegressionTests(CliCase):
                                          before)
                 self.assertNotIn("readme line", out)
                 self.assertNotIn("please keep", out)
-        self.assertNotIn("please keep", self.ok(self.nsit("similar", "please", "keep", "this", "one")))
+        self.assertEqual(self.ok(self.nsit("similar", "please", "keep", "this", "one", "quiet")),
+                         "nsit: nothing similar found.\n")
+
+    def test_env_value_with_inner_spaces_is_withheld(self) -> None:
+        value = "Zq9 vT4  pLm8 rWx2 kNb7"
+        (self.project / ".env").write_text('DB_PASSWORD="%s"\n' % value, encoding="utf-8")
+        (self.project / "CLAUDE.md").write_text("- Connect to staging using %s as the login\n" % value,
+                                                encoding="utf-8")
+        out = self.ok(self.nsit("similar", "Connect", "to", "staging", "using", "the", "login"))
+        self.assertIn("CLAUDE.md:1", out)
+        self.assertNotIn("pLm8", out)
+
+    def test_invalid_utf8_arguments_are_refused(self) -> None:
+        self.ok(self.add("title: Use pnpm\nwhy: x\nkeyword: install\n"))
+        rid = self.rules()[0].id
+        before = self.hashes()
+        arg = os.fsdecode(b"old \xff\xfe")
+        self.assertRefused(self.nsit("end", rid, "--reason", arg), before)
+        self.assertRefused(self.nsit("similar", arg), before)
 
     def test_dot_slash_distinct_matches(self) -> None:
         (self.project / "CLAUDE.md").write_text("# Rules\n\n- Never run tests before commit\n", encoding="utf-8")

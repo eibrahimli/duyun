@@ -337,15 +337,18 @@ def _stdin(stdin: Optional[IO[bytes]]) -> bytes:
 
 # ---------------------------------------------------------------- commands
 
-def _withhold(root: Path, texts: List[str]) -> List[str]:
-    """texts to print, each replaced by a note if it holds a secret or can't be checked
-    (memory and instruction files may hold one a person wrote; never print it)."""
+def _withhold(root: Path, texts: List[str], shown: Optional[List[str]] = None) -> List[str]:
+    """What to print for each text: shown[i] (default texts[i]), or a note naming the
+    detector if texts[i] holds a secret or can't be checked. texts are checked as
+    written, before any whitespace is squeezed, so `.env` values still match. Memory
+    and instruction files may hold a secret a person wrote; it is never printed."""
+    shown = list(texts) if shown is None else shown
     if not texts or secrets.check(texts, root).status == secrets.CLEAN:
-        return list(texts)
+        return shown
     out = []
-    for text in texts:
+    for text, show in zip(texts, shown):
         verdict = secrets.check([text], root)
-        out.append(text if verdict.status == secrets.CLEAN else
+        out.append(show if verdict.status == secrets.CLEAN else
                    "[text withheld: %s]" % ", ".join(verdict.reasons))
     return out
 
@@ -360,7 +363,7 @@ def _screen(root: Path, rule: store.Rule, memory: store.Memory, ignore: Sequence
     found = similar.find(root, rule.title, rule.scope, ignore=ignore)
     if found:
         lines = ["nsit: not saved. Similar instructions already exist:"]
-        for c, text in zip(found, _withhold(root, [_one_line(c.text) for c in found])):
+        for c, text in zip(found, _withhold(root, [c.text for c in found], [_one_line(c.text) for c in found])):
             lines.append("  %s (%s): %s" % (c.source, ", ".join(c.labels), text))
         lines.append("If the new rule means something else, run the same command again with --distinct for each "
                      "(for example --distinct %s). If it supersedes one, ask the user, then use "
@@ -467,8 +470,11 @@ def _cmd_list(root: Path, args: Sequence[str]) -> int:
     if not memory.rules:
         _write("nsit: no rules yet.")
         return 0
+    raw = ["\n".join([r.title, r.why or "", r.by or "", r.until or "", r.source or ""]
+                      + list(r.scope.paths + r.scope.commands + r.scope.keywords + r.forbid.paths
+                             + r.forbid.commands + r.requires)) for r in memory.rules]
     blocks = [_list_block(r) for r in memory.rules]
-    for r, block in zip(memory.rules, _withhold(root, blocks)):
+    for r, block in zip(memory.rules, _withhold(root, raw, blocks)):
         _write(block if block.startswith(r.id + "  ") else "%s  %s" % (r.id, block))
     return 0
 
@@ -502,7 +508,7 @@ def _cmd_similar(root: Path, args: Sequence[str]) -> int:
     if not found:
         _write("nsit: nothing similar found.")
         return 0
-    for c, shown in zip(found, _withhold(root, [_one_line(c.text) for c in found])):
+    for c, shown in zip(found, _withhold(root, [c.text for c in found], [_one_line(c.text) for c in found])):
         _write("%s  %.2f  %s: %s" % (c.source, c.score, ", ".join(c.labels), shown))
     return 0
 
@@ -512,6 +518,11 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
     try:
         if not argv:
             raise Usage(USAGE)
+        for arg in argv:
+            try:
+                arg.encode("utf-8")
+            except UnicodeEncodeError:  # argv bytes that aren't UTF-8 arrive as surrogates
+                raise Refuse("nsit: an argument is not valid UTF-8; nothing was changed.")
         cmd, args = argv[0], argv[1:]
         if cmd == "--version" and not args:
             _write("nsit %s" % __version__)
