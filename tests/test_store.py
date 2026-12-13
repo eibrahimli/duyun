@@ -291,6 +291,21 @@ class HandEditTests(StoreCase):
         start = crlf.index(b"## R-3f2a9c")
         self.assertEqual(self.read("permanent.md"), crlf[:start] + crlf[crlf.index(b"##   Keep"):])
 
+    def test_rule_after_an_unclosed_fence_survives_reload(self) -> None:
+        self.write("permanent.md", b"# Permanent rules\n\nAn example someone never closed:\n```\nnpm install\n")
+        saved = store.add(self.project, self.rule())
+        self.assertEqual(self.ids(store.load(self.project)), [saved.id])
+        self.assertIn(saved.id, self.ids(store.load(self.project)))
+        self.assertTrue(self.read("permanent.md").startswith(b"# Permanent rules\n\nAn example someone never closed"))
+
+    def test_hand_rule_after_an_unclosed_fence_loads(self) -> None:
+        self.write("permanent.md", b"~~~\nstray\n\n## R-aaaaaa: Still a rule\n- why: x\n")
+        self.assertEqual(self.ids(store.load(self.project)), ["R-aaaaaa"])
+
+    def test_closed_fence_still_hides_headings(self) -> None:
+        self.write("permanent.md", b"```\n## R-aaaaaa: example\n- why: x\n```\n\n## R-bbbbbb: Real\n- why: y\n")
+        self.assertEqual(self.ids(store.load(self.project)), ["R-bbbbbb"])
+
     def test_rule_ids_are_checked(self) -> None:
         self.copy_fixtures()
         for bad in ("not an id", "R-3f2a9c\nleak", ""):
@@ -502,6 +517,57 @@ class WriteTests(StoreCase):
         self.assertNotEqual(saved.id, first)
 
 
+class StateTests(StoreCase):
+    STATE = {"head_commit": "9f8e7d6", "count_by_id": {"R-3f2a9c": 2}, "shown_ids": ["R-0b1c2d"]}
+
+    def seed(self) -> None:
+        env.update_state(self.project, lambda s: s.update(self.STATE))
+
+    def test_every_write_keeps_the_existing_state(self) -> None:
+        self.copy_fixtures()
+        self.seed()
+        a = store.add(self.project, self.rule())
+        self.assertEqual(env.read_state(self.project), self.STATE)
+        store.set_field(self.project, a.id, "enforce", "block")
+        b = store.replace(self.project, a.id, self.rule(title="Other"), now=NOW)
+        store.end(self.project, b.id, "done", "Ana", now=NOW)
+        self.assertEqual(env.read_state(self.project), self.STATE)
+
+    def test_recovery_keeps_the_existing_state(self) -> None:
+        self.copy_fixtures()
+        self.seed()
+        with mock.patch.object(store, "_checkpoint", CrashTests.stop("replaced")), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        store.load(self.project)
+        self.assertEqual(env.read_state(self.project), self.STATE)
+
+    def test_a_stopped_recovery_keeps_the_existing_state(self) -> None:
+        self.copy_fixtures()
+        self.seed()
+        with mock.patch.object(store, "_checkpoint", CrashTests.stop("replaced")), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        self.write("permanent.md", self.read("permanent.md") + b"\nEdited.\n")
+        store.load(self.project)
+        state = env.read_state(self.project)
+        self.assertEqual(state.pop("recovery_stopped_ids"), ["R-3f2a9c"])
+        self.assertEqual(state, self.STATE)
+
+    def test_a_retried_write_keeps_the_existing_state(self) -> None:
+        self.copy_fixtures()
+        self.seed()
+        done = []
+
+        def meddle(stage: str) -> None:
+            if stage == "recorded" and not done:
+                done.append(stage)
+                with open(str(self.mem / "history.md"), "ab") as f:
+                    f.write(b"\nTyped meanwhile.\n")
+
+        with mock.patch.object(store, "_checkpoint", meddle):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        self.assertEqual(env.read_state(self.project), self.STATE)
+
+
 class SecretTests(StoreCase):
     def secret_rule_file(self) -> None:
         self.copy_fixtures()
@@ -612,6 +678,18 @@ class CrashTests(StoreCase):
                     raise _Kill(stage)
 
         return mock.patch.object(store, "_checkpoint", checkpoint)
+
+    @staticmethod
+    def stop(stage: str, nth: int = 1):
+        seen = {"n": 0}
+
+        def checkpoint(name: str) -> None:
+            if name == stage:
+                seen["n"] += 1
+                if seen["n"] == nth:
+                    raise _Kill(stage)
+
+        return checkpoint
 
     def where(self, rid: str) -> list:
         return [name for name in store.FILES if ("## %s" % rid).encode() in self.read(name)]
@@ -736,6 +814,25 @@ class CrashTests(StoreCase):
             store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
         self.write("history.md", self.read("history.md") + b"\nEdited.\n")
         self.assertEqual(self.read_meanwhile().count("R-3f2a9c"), 1)
+
+    def test_recovery_never_overwrites_an_edit_made_while_it_runs(self) -> None:
+        self.copy_fixtures()
+        with self.kill_at("recorded", 1), self.assertRaises(_Kill):
+            store.end(self.project, "R-3f2a9c", "done", "Ana", now=NOW)
+        edit = b"\nTyped while recovery ran.\n"
+
+        def meddle(stage: str) -> None:
+            if stage == "recover_replaced":  # history.md done; a person edits permanent.md
+                with open(str(self.mem / "permanent.md"), "ab") as f:
+                    f.write(edit)
+
+        with mock.patch.object(store, "_checkpoint", meddle):
+            m = store.load(self.project)
+        self.assertTrue(self.read("permanent.md").endswith(edit))
+        self.assertIn(b"## R-3f2a9c", self.read("permanent.md"))
+        self.assertTrue(any("R-3f2a9c" in n and "interrupted" in n for n in m.notices))
+        self.assertNotIn("store_pending", env.read_state(self.project))
+        self.assertEqual(self.tmp_files(), [])
 
     def test_interrupted_recovery_finishes_next_time(self) -> None:
         self.copy_fixtures()

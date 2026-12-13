@@ -131,7 +131,7 @@ def _parse(text: str) -> Tuple[List[_Block], bool]:
             i += 1
             continue
         m = _FENCE.match(content)
-        if m:
+        if m and any(_closes(c, m.group(1)) for _s, _e, c in lines[i + 1:]):
             fence = m.group(1)
             i += 1
             continue
@@ -531,6 +531,12 @@ def _exclusive(root: Path) -> Iterator[Path]:
         yield sd
 
 
+def _clear_pending(state: Dict[str, Any]) -> None:
+    """Remove the pending record in place. Returns None, so update_state keeps the rest
+    of the state (a returned value would replace it)."""
+    state.pop(PENDING, None)
+
+
 def _pending(sd: Path) -> Optional[Dict[str, Any]]:
     state = env._parse(env._read_state_file(sd, env.STATE_FILE))
     record = state.get(PENDING)
@@ -576,25 +582,32 @@ def _recover(root: Path, sd: Path) -> None:
         if now == after:
             continue
         if now == before and _hash_target(prepared) == after:
-            todo.append((prepared, target))
+            todo.append((prepared, target, before))
         else:
             ok = False
             break
     if not ok:
-        rid = record.get("rule_id")
-
-        def drop(state: Dict[str, Any]) -> None:
-            state.pop(PENDING, None)
-            if steps is not None and isinstance(rid, str) and _ANY_ID.match(rid):
-                stopped = [x for x in state.get(STOPPED, []) if x != rid]
-                state[STOPPED] = stopped + [rid]
-
-        env.update_state(root, drop)
+        _stop(root, record, steps is not None)
         return  # _cleanup removes the prepared files
-    for prepared, target in todo:
+    for prepared, target, before in todo:
+        if _hash_target(target) != before:  # a person changed it while recovery ran
+            _stop(root, record, True)
+            return
         os.replace(str(prepared), str(target))
         _checkpoint("recover_replaced")
-    env.update_state(root, lambda state: state.pop(PENDING, None))
+    env.update_state(root, _clear_pending)
+
+
+def _stop(root: Path, record: Dict[str, Any], notify: bool) -> None:
+    """Drop a pending record that can't be finished safely, keeping a notice by ID."""
+    rid = record.get("rule_id")
+
+    def drop(state: Dict[str, Any]) -> None:
+        state.pop(PENDING, None)
+        if notify and isinstance(rid, str) and _ANY_ID.match(rid):
+            state[STOPPED] = [x for x in state.get(STOPPED, []) if x != rid] + [rid]
+
+    env.update_state(root, drop)
 
 
 def _cleanup(sd: Path) -> None:
@@ -796,7 +809,7 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
             target = mdir / step["target_path"]
             if _hash_target(target) != step["before_hash"]:
                 if k == 0:  # nothing replaced yet: forget this attempt and start again
-                    env.update_state(root, lambda state: state.pop(PENDING, None))
+                    env.update_state(root, _clear_pending)
                     for tmp in prepared:
                         try:
                             os.unlink(str(tmp))
@@ -808,7 +821,7 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
             os.replace(str(sd / step["prepared_path"]), str(target))
             _checkpoint("replaced")
         _checkpoint("before_clear")
-        env.update_state(root, lambda state: state.pop(PENDING, None))
+        env.update_state(root, _clear_pending)
         return True
 
 
@@ -839,6 +852,15 @@ def _new_block(view: _View, rule: Rule, root: Path, name: str) -> Tuple[str, str
     return rid, block, _to_rule(parsed[0], rid, name)
 
 
+def _loads_once(text: str, rid: str) -> str:
+    """text, if the new rule rid loads back from it exactly once; else Refused."""
+    found = [b for b in _parse(text)[0] if (b.id or "").lower() == rid.lower()]
+    if len(found) != 1:
+        raise Refused("nsit: the new rule would not load back from the memory file as written, so nothing was "
+                      "saved. Check the file for an unusual Markdown construct around its end.")
+    return text
+
+
 def _date(now: Optional[float]) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() if now is None else now))
 
@@ -864,7 +886,7 @@ def add(root: Union[str, Path], rule: Rule) -> Rule:
     def planner(view: _View, root: Path) -> _Plan:
         name = _file_for(rule)
         rid, block, stored = _new_block(view, rule, root, name)
-        return _Plan(rid, rid, [(name, _append(view.text[name], block, name))], stored)
+        return _Plan(rid, rid, [(name, _loads_once(_append(view.text[name], block, name), rid))], stored)
 
     return _write(root, planner)
 
@@ -884,9 +906,9 @@ def replace(root: Union[str, Path], old_id: str, rule: Rule, now: Optional[float
         if new_name == name:
             if not new_block.endswith("\n"):
                 new_block += _nl(text)
-            changes.append((name, text[:block.start] + new_block + text[block.end:]))
+            changes.append((name, _loads_once(text[:block.start] + new_block + text[block.end:], rid)))
         else:
-            changes.append((new_name, _append(view.text[new_name], new_block, new_name)))
+            changes.append((new_name, _loads_once(_append(view.text[new_name], new_block, new_name), rid)))
             changes.append((name, _remove(text, block)))
         return _Plan(old_id, rid, changes, stored)
 
