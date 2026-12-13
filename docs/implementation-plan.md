@@ -124,6 +124,41 @@ cli      nsit add [--distinct ID] | adopt ID|FILE:LINE | replace ID|FILE:LINE   
 5. **RF5 Large repos:** `SessionStart` under 1 s on 10k files and 5k commits (folder walks and `git log` bounded, results cached). Test in T10.
 6. **RF6 Odd input and parallel use:** invalid UTF-8 (payloads, stdin, memory files, `.env`, git output), SHA-256 repositories (64-character IDs), and two sessions at once in one project. Never crash, and never mix sessions. Tests in T01, T02, T04, T05 and T07–T10.
 
+## Verified behaviour
+
+Checked in T00 on 2026-12-13 with Claude Code 2.1.346 on macOS, through `dev/probe/run` on a throwaway project: headless runs (`-p`, `stream-json` with hook events) and interactive runs driven through a terminal. **Flag** marks a difference from what the plan assumed; each needs a decision before the task named.
+
+- **Loading and environment**
+  - Confirmed: only `nsit-probe` loads (plus Claude Code's built-in `cc-plugin-*` plugins), its `SessionStart` `systemMessage` shows, and `solution/` doesn't load.
+  - Confirmed: hooks get `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and `CLAUDE_PROJECT_DIR` (equal to the payload's `cwd`); `CLAUDE_ENV_FILE` only at `SessionStart`. `bin/` is on the Bash `PATH`, and plugin variables are not set in Bash.
+  - **Flag (T01):** `CLAUDE_PROJECT_DIR` is not set in Bash either, so `nsit` run by Claude always finds the root through the fallbacks (memory folder, git top level, current folder).
+  - Confirmed: `allowed-tools: Bash(nsit add *)` runs `nsit add … <<'EOF'` without a prompt; `nsit list` and `nsit end` still need approval.
+  - **Flag (T12):** `claude plugin validate` warns that claude.ai refuses plugins with files in `bin/`. Claude Code and marketplace installs load them; only a claude.ai directory submission is affected.
+- **Context and decisions**
+  - Confirmed: `PreToolUse` `additionalContext` reaches Claude with the tool result, for every tool: it is recorded before the result and read on the next model call, after the tool ran. Read context therefore arrives before any edit; Edit, Write and Bash context only after.
+  - Confirmed: `deny` reasons reach Claude as the tool error `PreToolUse:<Tool> hook error: <reason>`, for Bash and Write.
+  - Confirmed (O1): a hook `ask` shows "Do you want to proceed?" with the reason and `[plugin:<name>]` in all six modes: default (named `manual` in the CLI, `default` in payloads), acceptEdits, plan, auto, dontAsk and bypassPermissions. Esc leaves the action undone. In headless `-p` runs an `ask` is denied automatically with its reason, even in bypassPermissions and with an allow rule. Nothing custom is needed.
+- **Session events**
+  - Confirmed: plain stdout and JSON `additionalContext` from `SessionStart` and `UserPromptSubmit` both reach Claude, also from two hooks on one event.
+  - Confirmed: `compact` fires after `PreCompact` (`trigger: manual`), and its context is added after the compact boundary. `clear` fires and its context arrives. `resume` keeps the `session_id`.
+  - **Flag (T07, T08):** `/clear` ends the session (`SessionEnd`, `reason: clear`) and starts one with a **new** `session_id`. Shown-rules records reset as intended, but `session` rules would end at `/clear`.
+  - **Flag (T07, T08, T10):** context from `SessionStart` on `resume` is not reliable. Claude saw it in 2 of 3 resumed sessions; in the third (resumed 4 times, headless and interactive) it never arrived and the transcript holds no trace of it. Notices meant for a resumed session need a second route, such as the first `UserPromptSubmit`.
+  - `SessionEnd` reasons seen: `prompt_input_exit`, `clear`, `other` (headless).
+- **Tool results and Stop**
+  - Confirmed: `PostToolUse` fires when Read, Edit, Write, NotebookEdit or Bash succeeds. The Bash `tool_response` has `stdout`, `stderr`, `interrupted`, `isImage` and `noOutputExpected`, and no exit code.
+  - Confirmed: a non-zero Bash exit fires only `PostToolUseFailure`, with `error` starting `Exit code N` (seen 1 and 3) and `is_interrupt: false`.
+  - A tool call refused by input validation (NotebookEdit on a file not yet read) fires no hook at all.
+  - Confirmed: a `Stop` block continues the turn once; the next `Stop` has `stop_hook_active: true`. **Flag (T06):** the user sees "Stop hook reported a problem" and a "stop hook problem" status, so the backstop reason must read well to a person.
+- **Heredoc input (O3)**
+  - Confirmed: a `key: value` payload with repeated keys, quotes, backticks, `$()` and non-ASCII text, piped through a quoted heredoc, reaches stdin byte for byte (SHA-256 match, heredoc adds the final newline). `PreToolUse` sees the whole command (same length).
+  - **Flag (T05, T06):** a JSON payload arrives byte for byte when it runs, but Claude Code's own Bash check stops it ("Contains brace with quote character (expansion obfuscation)"), even under `allowed-tools: Bash(nsit add *)`. Through the skill, only `key: value` input runs without a prompt.
+- **Other**
+  - Confirmed: subagent tool calls carry `agent_id` and `agent_type` (`SubagentStop` adds `agent_transcript_path`); the main agent's calls have neither.
+  - Tool names: `Read`, `Edit`, `Write`, `NotebookEdit` (input `notebook_path`, `cell_id`, `new_source`; a deferred tool Claude loads through `ToolSearch`), `Bash`, `Agent` (subagents), `ToolSearch`. Matchers `Read` and `Edit|Write|NotebookEdit|Bash` match as intended.
+  - Payload keys: `session_id`, `transcript_path`, `cwd` and `hook_event_name` everywhere; tool events, `UserPromptSubmit` and `Stop` add `permission_mode` and `prompt_id` (usable for "once per prompt", D7); `SessionStart` has no `permission_mode`. Synthetic examples are in `tests/fixtures/hooks/`.
+  - Cold start (probe: read stdin, log, reply): median 49 ms on `/usr/bin/python3` 3.9.6 (26 ms for a bare `python3 -I`), 20 ms on 3.14. In sessions, median 28 ms, p90 41 ms, max 55 ms over 152 calls. Hooks on one event start together.
+  - Confirmed: a crashing hook (uncaught exception, exit 1) blocks nothing, and Claude isn't told. Exit code 2 was not tested.
+
 ## Tasks
 
 T03 can run alongside T02 and T04. T08, T10 and T11 can run in any order once their dependencies are done.
@@ -133,23 +168,23 @@ Deps: none · Files: `dev/probe/` (plugin `nsit-probe`, `run` script), `tests/fi
 - `dev/probe/run <project>` starts Claude the way `./try-plugin` does, but loads the probe with `--plugin-dir` (`try-plugin` always loads `solution/`).
 - The probe logs only metadata, to `dev/probe/out/` (gitignored): event, key names, value types and lengths, `source`/`tool_name`/`permission_mode`, booleans. It never logs prompts, commands, file contents, paths or environment values. Fixtures are synthetic.
 - Confirm or flag each point before T01, then add a "Verified behaviour" section to this plan.
-- [ ] **Loading and environment:**
+- [x] **Loading and environment:**
   - Only the probe loads: its `SessionStart` message shows, and `solution/` doesn't load.
   - Hooks get `${CLAUDE_PLUGIN_ROOT}` and `CLAUDE_PROJECT_DIR`. `bin/` is on the Bash `PATH`, but plugin variables are not set in Bash; record whether `CLAUDE_PROJECT_DIR` is.
   - `allowed-tools: Bash(nsit add *)` skips the prompt for that subcommand only, also when the command carries a heredoc.
-- [ ] **Context and decisions:**
+- [x] **Context and decisions:**
   - `additionalContext` arrives with the Read result, but for Edit, Write and Bash only after the tool has run.
   - `deny` reasons reach Claude.
   - Record in which permission modes a hook `ask` shows a dialog (default, acceptEdits, plan, bypass, auto). Approval relies on it, and nothing custom is added unless a mode skips it (O1).
-- [ ] **Session events:**
+- [x] **Session events:**
   - Both plain stdout and JSON `additionalContext` from `SessionStart` and `UserPromptSubmit` reach Claude.
   - The `compact` and `clear` sources fire. Record whether `resume` keeps the `session_id`.
-- [ ] **Tool results and Stop:**
+- [x] **Tool results and Stop:**
   - `PostToolUse` fires when Edit, Write or Bash succeeds.
   - `PostToolUseFailure` fires on a non-zero Bash exit, with an `error` that starts `Exit code N`.
   - A `Stop` block continues the turn once (`stop_hook_active`).
-- [ ] **Heredoc input (O3):** `key: value` payloads (with repeated keys) and JSON payloads that Claude pipes through a quoted heredoc reach stdin byte for byte (SHA-256 match), even with quotes, backticks, `$()` and non-ASCII text. `PreToolUse` sees the whole command (compared by length only).
-- [ ] **Other:** subagent calls carry `agent_id`. Exact tool names are listed. Cold-start hook time is measured. A crashing hook blocks nothing.
+- [x] **Heredoc input (O3):** `key: value` payloads (with repeated keys) and JSON payloads that Claude pipes through a quoted heredoc reach stdin byte for byte (SHA-256 match), even with quotes, backticks, `$()` and non-ASCII text. `PreToolUse` sees the whole command (compared by length only).
+- [x] **Other:** subagent calls carry `agent_id`. Exact tool names are listed. Cold-start hook time is measured. A crashing hook blocks nothing.
 
 ### T01 Plugin skeleton, test runner and environment
 Deps: T00 · Files: `.claude-plugin/plugin.json`, `../.claude-plugin/marketplace.json`, `hooks/hooks.json`, `hooks/dispatch.py`, `bin/nsit`, `skills/remember/SKILL.md` (stub), `lib/nsit/__init__.py`, `lib/nsit/env.py`, `dev/test`, `tests/test_dispatch.py`, `tests/test_env.py`
