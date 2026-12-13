@@ -12,7 +12,7 @@ The plan's Global constraints on secrets, private instruction files and approval
 
 - No real secrets, client code or personal data anywhere in the repo, commit messages or PR text. Work log privacy is set by `CLAUDE.md`.
 - Fake secrets are obviously fake and assembled at test time (for example `"sk-ant-" + "x" * 24`), written to temporary folders, so no committed file matches `./check`'s patterns.
-- Tests prove a secret value never reaches stdout, stderr, exceptions, deny reasons, `systemMessage`, state, history or memory files: only the detector or `.env` key name.
+- Tests prove the plugin never puts a secret value into stdout, stderr, exceptions, deny reasons, `systemMessage`, or anything it writes to state, history or memory files: only the detector or `.env` key name. (A secret a person adds by hand stays put and is reported, T11.)
 - Debug output prints metadata only, never prompts, commands, file contents or environment values, and is removed before review.
 - Every code path that can fail inside a secret gate has a test that forces the error and shows the gate fails closed.
 
