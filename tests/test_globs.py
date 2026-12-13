@@ -570,6 +570,14 @@ class ConditionNeeds(unittest.TestCase):
         self.assertEqual(ok("make lint &"), [])
         self.assertIsNone(globs.succeeded("echo 'x", "."))
 
+    def test_nothing_is_proven_when_the_shell_may_end_early(self) -> None:
+        for cmd in ("[ -f Makefile ] || exit 0; make lint", "cd api || exit 0; make lint",
+                    "exec true; make lint", "trap 'exit 0' ERR; make lint", "f() { return 0; }; make lint",
+                    "kill -9 $$; make lint", "logout; make lint"):
+            found = globs.succeeded(cmd, ".")
+            self.assertTrue(found is None or found[1] == frozenset(), cmd)
+        self.assertEqual(len(globs.succeeded("make lint && echo exited", ".")[1]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

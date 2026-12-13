@@ -867,9 +867,16 @@ def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
     return found[0] if found is not None else None
 
 
+# Commands that can end the shell, or make it exit 0, before later parts run.
+_ENDERS = frozenset({"exit", "return", "logout", "trap", "kill"})
+_EXEC = re.compile(r"(?<![\w.-])exec(?![\w.-])")
+
+
 def succeeded(cmd: str, cwd: Optional[str]) -> Optional[Tuple[List[Part], FrozenSet[int]]]:
     """``command_parts``, and the indices of the parts that certainly succeeded when the
-    whole command exits 0 (T07: required commands done in a chain)."""
+    whole command exits 0 (T07: required commands done in a chain). Nothing is proven
+    when a part could end the shell early with status 0 (exit, return, logout, trap,
+    kill, or exec anywhere in the text): the parts after it may never have run."""
     if not isinstance(cmd, str) or len(cmd) > MAX_COMMAND:
         return None
     try:
@@ -882,6 +889,8 @@ def succeeded(cmd: str, cwd: Optional[str]) -> Optional[Tuple[List[Part], Frozen
             sub, depth, folder, base = later[k]
             k += 1
             _flatten(sub, depth, folder, base, out, later)
+        if _EXEC.search(cmd) or any(p.words and p.words[0] in _ENDERS for p in out):
+            ok = frozenset()
         return out, ok
     except (_Fail, RecursionError):
         return None
