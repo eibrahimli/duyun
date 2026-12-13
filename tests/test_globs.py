@@ -294,5 +294,85 @@ class CommandParts(unittest.TestCase):
         self.assertEqual([p.words[0] for p in parts], ["nsit", "npm"])
 
 
+class ReviewRegressions(ProjectCase):
+    """Findings from the T03 review, each reproduced before its fix."""
+
+    def test_deep_parameter_nesting_gives_none(self) -> None:
+        self.assertIsNone(globs.command_parts("echo " + "${" * 3000 + "}" * 3000, "."))
+        self.assertIsNone(globs.command_parts('echo "' + '${X:-"' * 2000 + '"}' * 2000 + '"', "."))
+
+    def test_long_prefixes_are_linear(self) -> None:
+        for unit in ("> a ", "A=1 ", "! "):
+            start = time.perf_counter()
+            parts = globs.command_parts(unit * 40000 + "npm i", ".")
+            self.assertLess(time.perf_counter() - start, 0.5, unit)
+            self.assertEqual(parts[0].words[-2:], ["npm", "i"])
+
+    def test_command_globs_do_not_backtrack(self) -> None:
+        cases = (("npm install****x", "npm install " + "y" * 100000),
+                 ("git commit -m *a*a*a*b", "git commit -m " + "a" * 100000))
+        for pattern, cmd in cases:
+            start = time.perf_counter()
+            self.assertFalse(globs.match_command(pattern, Part(cmd.split(" "), None, ".")))
+            self.assertLess(time.perf_counter() - start, 0.5, pattern)
+        self.assertTrue(matches("git commit -m *a*b", "git commit -m xaxb"))
+        self.assertTrue(matches("npm i? *", "npm ix d"))
+        self.assertFalse(matches("npm i?", "npm i"))
+
+    def test_substituted_text_is_not_part_of_the_word(self) -> None:
+        cmd = "git commit -m \"$(cat <<'EOF'\nwhy we never use --no-verify\nEOF\n)\""
+        parts = self.parts_of(cmd)
+        self.assertFalse(globs.match_command("git commit *--no-verify*", parts[0]))
+        self.assertTrue(globs.match_command("git commit -m *", parts[0]))
+        words = [p.words for p in self.parts_of('eval "$(ssh-agent -s)"')]
+        self.assertEqual(words, [["eval", globs.SUBSTITUTED], ["ssh-agent", "-s"], [globs.SUBSTITUTED]])
+        self.assertEqual([p.words for p in self.parts_of('bash -c "echo $(npm install)"')][1:],
+                         [["npm", "install"], ["echo", globs.SUBSTITUTED]])
+        self.assertEqual(self.parts_of("cd $(git rev-parse --show-toplevel) && x")[1].folder, None)
+
+    def parts_of(self, cmd: str) -> list:
+        parts = globs.command_parts(cmd, ".")
+        self.assertIsNotNone(parts, repr(cmd))
+        return parts
+
+    def test_letter_case_on_a_case_insensitive_disk(self) -> None:
+        (self.project / "Src").mkdir()
+        (self.project / "Src" / "a.ts").write_text("x", encoding="utf-8")
+        upper = str(self.project).upper()
+        if not os.path.exists(str(self.project / "SRC" / "A.TS")) or not os.path.exists(upper):
+            self.skipTest("this disk tells letter case apart")
+        self.assertEqual(globs.rel_path(self.project, "SRC/A.TS"), "Src/a.ts")
+        self.assertEqual(globs.rel_path(upper, "src/A.ts"), "Src/a.ts")
+        self.assertEqual(globs.rel_path(self.project, upper + "/sRC/new.ts"), "Src/new.ts")
+
+    def test_background_and_piped_cd_do_not_carry_over(self) -> None:
+        def folders(cmd: str) -> list:
+            return [p.folder for p in self.parts_of(cmd)]
+        self.assertEqual(folders("cd web & npm i"), [".", "."])
+        self.assertEqual(folders("{ cd web; } | cat; npm i"), [".", ".", "."])
+        self.assertEqual(folders("x | { cd a; y; } && z"), [".", ".", "a", "."])
+        self.assertEqual(folders("{ cd a; y; } & z"), [".", "a", "."])
+
+    def test_groups_after_keywords(self) -> None:
+        for cmd in ("if true; then { npm install; }; fi", "! { npm install; }", "time (npm install)",
+                    "if (npm install); then x; fi", "while { npm install; }; do x; done"):
+            self.assertTrue(matches("npm install*", cmd), cmd)
+
+    def test_patterns_that_could_never_match_are_refused(self) -> None:
+        for p in ('git commit -m "wip"*', "git commit -m 'wip'", "FOO=1 npm *", "(npm install)",
+                  "/usr/bin/", "{ npm", "npm\\ i"):
+            self.assertIsNotNone(globs.pattern_error("command", p), p)
+        for p in ("**/*.*", "*.*", "**/.*"):
+            self.assertIsNotNone(globs.pattern_error("path", p), p)
+        for p in ("**/*.md", ".env*", "src/*.*"):
+            self.assertIsNone(globs.pattern_error("path", p), p)
+
+    def test_wrapper_option_clusters(self) -> None:
+        for cmd in ("sudo -Eu root npm i", "sudo -iu root npm i", "sudo -uroot npm i",
+                    "env -S 'npm i'", "env -iS 'npm i'", "bash -O extglob -c 'npm i'",
+                    "sudo -- npm i", "exec -cl npm i"):
+            self.assertTrue(matches("npm i", cmd), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

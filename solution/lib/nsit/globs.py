@@ -32,7 +32,8 @@ MAX_COMMAND = 1024 * 1024
 # Prefixes that run the command after them, and shell words that start a command.
 WRAPPERS = frozenset({"sudo", "env", "command", "exec", "time", "nohup"})
 _WRAPPER_ARGS = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "-R"}),
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "-R",
+                   "--user", "--group", "--host", "--prompt", "--chdir", "--other-user"}),
     "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
     "exec": frozenset({"-a"}),
     "time": frozenset({"-f", "-o"}),
@@ -40,6 +41,11 @@ _WRAPPER_ARGS = {
     "nohup": frozenset(),
 }
 KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!"})
+# Words that may come before a ( … ) or { …; } group.
+_GROUP_LEAD = KEYWORDS | {"time"}
+# Stands in a word for the text of a $(…), `…` or <(…) substitution, which is parsed
+# as its own part: plain characters, so a re-parse (bash -c, eval) leaves it alone.
+SUBSTITUTED = "\ufffc"
 SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
@@ -68,9 +74,46 @@ def rel_path(root: Union[str, Path], path: Union[str, Path]) -> Optional[str]:
     if full == base:
         return "."
     prefix = base.rstrip("/") + "/"
-    if not full.startswith(prefix):
+    if full.startswith(prefix):
+        rel = full[len(prefix):]
+    elif _folds_case(base) and (full + "/").lower().startswith(prefix.lower()):
+        rel = full[len(prefix):]
+        if not rel:
+            return "."
+    else:
         return None
-    return full[len(prefix):]
+    return _disk_case(base, rel) if _folds_case(base) else rel
+
+
+@lru_cache(maxsize=64)
+def _folds_case(base: str) -> bool:
+    """Whether the disk holding ``base`` treats letter case as the same name (macOS)."""
+    flipped = base.swapcase()
+    if flipped == base:
+        return False
+    try:
+        return os.path.samefile(base, flipped)
+    except (OSError, ValueError):
+        return False
+
+
+def _disk_case(base: str, rel: str) -> str:
+    """``rel`` with each existing name spelled as on disk, so case can't dodge a glob."""
+    out, cur = [], base
+    for name in rel.split("/"):
+        try:
+            names = os.listdir(cur) if cur is not None else []
+        except OSError:
+            names = []
+        if name not in names:
+            same = [n for n in names if n.lower() == name.lower()]
+            if len(same) == 1:
+                name = same[0]
+            else:
+                cur = None
+        out.append(name)
+        cur = os.path.join(cur, name) if cur is not None else None
+    return "/".join(out)
 
 
 def _segments(pattern: str) -> List[str]:
@@ -145,16 +188,20 @@ def pattern_error(kind: str, pattern: str) -> Optional[str]:
         segs = _segments(pattern)
         if ".." in segs:
             return "a path pattern must stay inside the project folder"
-        if all(set(s) <= {"*", "?"} for s in segs):
+        if all(set(s) <= {"*", "?", "."} for s in segs):
             return "a path pattern must name a fixed folder or file, not match every file"
         return None
-    if any(op in pattern for op in (";", "|", "&", "`", "$(")):
-        return "a command pattern must be one command, without ; | & or substitutions"
-    first = _basename(pattern.split()[0])
-    if not first or "*" in first or "?" in first:
+    if any(op in pattern for op in (";", "|", "&", "`", "$(", "(", ")")):
+        return "a command pattern must be one command, without ; | & ( ) or substitutions"
+    if any(q in pattern for q in "'\"\\"):
+        return "a command pattern is matched against unquoted words: leave out quotes and backslashes"
+    head = pattern.split()[0]
+    first = _basename(head)
+    if not first or first.endswith("/") or "*" in first or "?" in first:
         return "a command pattern must start with a fixed command name"
-    if first in WRAPPERS or first in KEYWORDS:
-        return "a command pattern must start with the command itself, not a prefix such as sudo or env"
+    if first in WRAPPERS or first in _GROUP_LEAD or first in ("{", "}") or _ASSIGN.match(head):
+        return ("a command pattern must start with the command itself, "
+                "not a prefix such as sudo, env or VAR=value")
     return None
 
 
@@ -166,25 +213,44 @@ def _basename(word: str) -> str:
     return word
 
 
-def _command_word_rx(word: str) -> str:
-    return "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in word)
+def _chunk(chunk: str) -> Tuple[Pattern[str], int]:
+    """A piece of a command glob between ``*``s, and its fixed length."""
+    rx = re.compile("".join("." if c == "?" else re.escape(c) for c in chunk), re.DOTALL)
+    return rx, len(chunk)
 
 
 @lru_cache(maxsize=512)
-def _command_rx(pattern: str) -> Optional[Pattern[str]]:
+def _command_glob(pattern: str) -> Optional[Tuple[Tuple[Tuple[Pattern[str], int], ...], ...]]:
+    """The pattern's accepted forms, each a tuple of chunks; a trailing `` *`` adds the
+    bare command as a second form."""
     words = pattern.split()
     if not words:
         return None
     words[0] = _basename(words[0])
     if not words[0] or "*" in words[0] or "?" in words[0]:
         return None
-    tail = len(words) > 1 and words[-1] == "*"
-    if tail:
-        words = words[:-1]
-    rx = " ".join(_command_word_rx(w) for w in words)
-    if tail:
-        rx += "(?: .*)?"
-    return re.compile(rx, re.DOTALL)
+    forms = [" ".join(words)]
+    if len(words) > 1 and words[-1] == "*":
+        forms.append(" ".join(words[:-1]))
+    return tuple(tuple(_chunk(c) for c in f.split("*")) for f in forms)
+
+
+def _glob_match(chunks: Tuple[Tuple[Pattern[str], int], ...], text: str) -> bool:
+    """Glob match without backtracking: chunks have fixed lengths, so the first sits at
+    the start, the last at the end, and each one between is taken leftmost."""
+    if len(chunks) == 1:
+        return bool(chunks[0][0].fullmatch(text))
+    (first, flen), (last, llen) = chunks[0], chunks[-1]
+    end = len(text) - llen
+    if end < flen or not first.match(text, 0, flen) or not last.match(text, end):
+        return False
+    pos = flen
+    for rx, _ in chunks[1:-1]:
+        m = rx.search(text, pos, end)
+        if not m:
+            return False
+        pos = m.end()
+    return True
 
 
 def match_command(pattern: str, part: Part) -> bool:
@@ -192,8 +258,9 @@ def match_command(pattern: str, part: Part) -> bool:
     words = getattr(part, "words", None)
     if not isinstance(pattern, str) or not words:
         return False
-    rx = _command_rx(pattern)
-    return bool(rx and rx.fullmatch(" ".join(words)))
+    forms = _command_glob(pattern)
+    text = " ".join(words)
+    return bool(forms) and any(_glob_match(f, text) for f in forms)
 
 
 class _Fail(Exception):
@@ -201,21 +268,23 @@ class _Fail(Exception):
 
 
 class _Cmd:
-    __slots__ = ("tokens", "subs")
+    __slots__ = ("tokens", "subs", "bg")
 
     def __init__(self, tokens: List[List[Any]], subs: List[Tuple[Any, int]]) -> None:
         self.tokens = tokens  # [text, kind, quote position]; kind w(ord), r(edirect), t(arget)
         self.subs = subs      # (sequence, depth) of each substitution in its words
+        self.bg = False       # ended by &: runs in the background, in a subshell
 
 
 class _Group:
-    __slots__ = ("subshell", "body", "depth", "subs")
+    __slots__ = ("subshell", "body", "depth", "subs", "bg")
 
     def __init__(self, subshell: bool, body: List[Tuple[Optional[str], Any]], depth: int) -> None:
         self.subshell = subshell
         self.body = body
         self.depth = depth
         self.subs = []  # type: List[Tuple[Any, int]]
+        self.bg = False
 
 
 class _Parser:
@@ -244,6 +313,7 @@ class _Parser:
             if item is not None:
                 items.append((joiner, item))
                 joiner, pending = None, False
+                item.bg = sep == "&"
             elif sep in ("&&", "||", "|") or (pending and sep in (";", "&")):
                 raise _Fail
             if sep in ("eof", "end"):
@@ -304,13 +374,16 @@ class _Parser:
                 self.i += 1
                 return done("end")
             elif c == "(":
-                if toks or group is not None or depth >= MAX_DEPTH:
+                if not _group_may_start(toks) or group is not None or depth >= MAX_DEPTH:
                     raise _Fail
+                del toks[:]
                 self.i += 1
                 group = _Group(True, self.seq(depth + 1, ")"), depth + 1)
-            elif c == "{" and not toks and group is None and nxt in (" ", "\t", "\n"):
+            elif (c == "{" and _group_may_start(toks) and group is None
+                  and nxt in (" ", "\t", "\n")):
                 if depth >= MAX_DEPTH:
                     raise _Fail
+                del toks[:]
                 self.i += 1
                 group = _Group(False, self.seq(depth + 1, "}"), depth + 1)
             elif (c == "}" and end == "}" and not toks and group is None
@@ -370,9 +443,8 @@ class _Parser:
         out = []  # type: List[str]
         qpos = -1
         if s[self.i] in "<>" and s[self.i + 1:self.i + 2] == "(":
-            start = self.i
             self.substitution(depth, subs, 2)
-            out.append(s[start:self.i])
+            out.append(SUBSTITUTED)
         while self.i < n:
             c = s[self.i]
             if c in _BREAK:
@@ -444,7 +516,7 @@ class _Parser:
 
     def dollar(self, depth: int, subs: List[Tuple[Any, int]], out: List[str], quoted: bool) -> None:
         s, n = self.s, self.n
-        start = self.i
+        start, found = self.i, len(subs)
         nxt = s[self.i + 1:self.i + 2]
         if s.startswith("$((", self.i):
             level, j = 2, self.i + 3
@@ -489,7 +561,7 @@ class _Parser:
             return
         else:
             self.i += 1
-        out.append(s[start:self.i])
+        out.append(SUBSTITUTED if len(subs) > found else s[start:self.i])
 
     def ansi_c(self, out: List[str]) -> None:
         s, n = self.s, self.n
@@ -511,7 +583,7 @@ class _Parser:
 
     def backtick(self, depth: int, subs: List[Tuple[Any, int]], out: List[str]) -> None:
         s, n = self.s, self.n
-        start, j = self.i, self.i + 1
+        j = self.i + 1
         inner = []
         while True:
             if j >= n:
@@ -529,7 +601,7 @@ class _Parser:
             raise _Fail
         subs.append((_Parser("".join(inner)).parse(depth + 1), depth + 1))
         self.i = j + 1
-        out.append(s[start:self.i])
+        out.append(SUBSTITUTED)
 
 
 def _is_assignment(text: str, qpos: int) -> bool:
@@ -537,46 +609,67 @@ def _is_assignment(text: str, qpos: int) -> bool:
     return bool(m) and m.end() <= qpos  # type: ignore[union-attr]
 
 
-def _drop_redirects(toks: List[List[Any]]) -> List[List[Any]]:
-    while toks and toks[0][1] == "r":
-        toks = toks[2:] if len(toks) > 1 and toks[1][1] == "t" else toks[1:]
-    return toks
+def _group_may_start(toks: List[List[Any]]) -> bool:
+    """Whether a ( or { here starts a group: nothing but keywords such as ``if`` before it."""
+    return all(t[1] == "w" and t[2] == len(t[0]) and t[0] in _GROUP_LEAD for t in toks)
 
 
-def _after_wrapper(name: str, toks: List[List[Any]]) -> Optional[List[List[Any]]]:
-    """The tokens after wrapper ``name`` and its options; None if it doesn't run them."""
+def _skip_redirects(toks: List[List[Any]], i: int) -> int:
+    while i < len(toks) and toks[i][1] == "r":
+        i += 2 if i + 1 < len(toks) and toks[i + 1][1] == "t" else 1
+    return i
+
+
+def _after_wrapper(name: str, toks: List[List[Any]], i: int,
+                   split: bool) -> Optional[Tuple[List[List[Any]], int]]:
+    """Tokens and index where the command after wrapper ``name`` starts; None if the
+    wrapper doesn't run one (``command -v``). With ``split``, ``env -S STRING`` runs the
+    words of STRING."""
     with_arg = _WRAPPER_ARGS[name]
-    i = 0
     while i < len(toks) and toks[i][1] == "w" and toks[i][0].startswith("-"):
         opt = toks[i][0]
+        i += 1
         if opt == "--":
-            i += 1
             break
-        if name == "command" and ("v" in opt or "V" in opt):
-            return None
-        i += 2 if opt in with_arg else 1
-    return toks[i:]
+        if opt.startswith("--"):
+            flag, value = opt, None  # type: Tuple[str, Optional[str]]
+            if "=" in opt or opt not in with_arg:
+                continue
+        else:
+            if name == "command" and ("v" in opt or "V" in opt):
+                return None
+            k = next((k for k in range(1, len(opt)) if "-" + opt[k] in with_arg), 0)
+            if not k:
+                continue
+            flag, value = "-" + opt[k], opt[k + 1:] or None
+        if value is None:
+            value = toks[i][0] if i < len(toks) else None
+            i += 1
+        if split and name == "env" and flag in ("-S", "--split-string") and value:
+            return [[w, "w", len(w)] for w in value.split()] + toks[i:], 0
+    return toks, i
 
 
 def _words(tokens: List[List[Any]]) -> List[str]:
     """Words of one command, without assignments, wrappers or leading redirects."""
-    toks = _drop_redirects(tokens)
-    while toks:
-        text, kind, qpos = toks[0]
+    toks, i, split = tokens, _skip_redirects(tokens, 0), True
+    while i < len(toks):
+        text, kind, qpos = toks[i]
         if kind == "w" and _is_assignment(text, qpos):
-            toks = _drop_redirects(toks[1:])
+            i = _skip_redirects(toks, i + 1)
             continue
         if kind == "w" and qpos == len(text) and text in KEYWORDS:
-            toks = toks[1:]
+            i += 1
             continue
         name = _basename(text)
         if name in WRAPPERS:
-            rest = _after_wrapper(name, toks[1:])
-            if rest is not None:
-                toks = _drop_redirects(rest)
+            after = _after_wrapper(name, toks, i + 1, split)
+            if after is not None:
+                split = split and after[0] is toks
+                toks, i = after[0], _skip_redirects(after[0], after[1])
                 continue
         break
-    words = [t[0] for t in toks]
+    words = [t[0] for t in toks[i:]]
     if words:
         words[0] = _basename(words[0])
     return words
@@ -593,7 +686,7 @@ def _inline_script(words: List[str]) -> Optional[str]:
     k = 1
     while k < len(words):
         w = words[k]
-        if w in ("-o", "+o"):
+        if w in ("-o", "+o", "-O", "+O"):
             k += 2
             continue
         if w == "--" or not w.startswith(("-", "+")):
@@ -613,7 +706,7 @@ def _cd(folder: Optional[str], args: List[str]) -> Optional[str]:
     if i >= len(args):
         return None  # home folder: unknown
     t = args[i]
-    if not t or t == "-" or t.startswith("~") or any(c in t for c in "$`*?["):
+    if not t or t == "-" or t.startswith("~") or any(c in t for c in "$`*?[" + SUBSTITUTED):
         return None
     if t.startswith("/"):
         return posixpath.normpath(t)
@@ -633,7 +726,7 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
             if len(out) > start:
                 out[start] = out[start]._replace(joiner=joiner)
             later.extend((sub, d, folder) for sub, d in item.subs)
-            if not item.subshell:
+            if not (item.subshell or item.bg or joiner == "|" or nxt == "|"):
                 folder = after
             continue
         words = _words(item.tokens)
@@ -642,7 +735,8 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
         script = _inline_script(words)
         if script is not None:
             later.append((_Parser(script).parse(depth + 1), depth + 1, folder))
-        if words and words[0] in ("cd", "pushd") and joiner != "|" and nxt != "|":
+        if (words and words[0] in ("cd", "pushd") and not item.bg
+                and joiner != "|" and nxt != "|"):
             folder = _cd(folder, words[1:])
     return folder
 
@@ -666,5 +760,5 @@ def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
             k += 1
             _flatten(sub, depth, folder, out, later)
         return out
-    except _Fail:
+    except (_Fail, RecursionError):
         return None
