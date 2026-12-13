@@ -24,7 +24,7 @@ One-off instructions for the current task are not rules: skip them.
 - `forbid_path:` / `forbid_command:` only for a clear action the rule rules out. `requires:` only for a command that must succeed after edits and before a `command:` in scope (`make test` before `git push`).
 - `until:` for a rule that ends: `merged <branch> -> <target>`, `exists <path>`, `missing <path>`, `date YYYY-MM-DD` or `session`.
 - **Lesson:** the failing command, exactly as it failed, as `command:` and `forbid_command:`, plus `enforce: advisory`. A glob without `*` matches only that exact command, not the fixed one. It reminds once and never blocks.
-- Secrets: never write a secret value anywhere, private files included. Name the `.env` key that holds it instead ("the token in `.env` key `DEPLOY_TOKEN`"). To find the key, list key names only, never values: `sed -n 's/^\(export \)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' .env`. If none fits, ask the user which key to name.
+- Secrets: never write a secret value anywhere, private files included. Name the `.env` key that holds it instead ("the token in `.env` key `DEPLOY_TOKEN`"). To find the key, list key names only, never values: `sed -n 's/^\(export \)\{0,1\}\([A-Z_][A-Z0-9_]\{0,39\}\)=.*/\2/p' .env`. If none fits, ask the user which key to name.
 
 ## Flow
 
