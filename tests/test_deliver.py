@@ -421,6 +421,108 @@ class LintBeforeCommit(DeliverCase):
         self.assertIsInstance(env.read_state(self.project, SESSION).get("deliver"), dict)
 
 
+# ---------------------------------------------------------------- review findings
+
+class ReviewFindings(DeliverCase):
+    def test_pause_lists_every_rule_it_marks_shown(self) -> None:
+        many = "".join(block("R-%06x" % k, "Rule %d about npm with a long title " % k + "x" * 100,
+                             why="why %d " % k + "y" * 120, scope="commands `npm *`",
+                             forbid="commands `npm *`") + "\n" for k in range(20))
+        self.rules(many)
+        reason = self.reason(self.bash("npm i"))
+        self.assertLessEqual(len(reason), 4000)
+        for k in range(20):
+            self.assertIn("R-%06x" % k, reason)
+        self.assertEqual(self.bash("npm i"), {})
+
+    def test_pause_too_big_marks_only_listed_rules(self) -> None:
+        self.rules("".join(block("R-%06x" % k, "Rule %d" % k, forbid="commands `npm *`") + "\n"
+                           for k in range(200)))
+        seen = set()
+        for _ in range(10):
+            out = self.bash("npm i")
+            if not out:
+                break
+            reason = self.reason(out)
+            self.assertLessEqual(len(reason), 4000)
+            self.assertEqual("more rules also apply" in reason, len(seen) + reason.count("\n- R-") < 200)
+            listed = {k for k in range(200) if "R-%06x:" % k in reason or "R-%06x " % k in reason}
+            self.assertTrue(listed)
+            self.assertFalse(listed & seen, "a rule is listed once")
+            seen |= listed
+        self.assertEqual(seen, set(range(200)))
+
+    def test_stopped_recovery_notice_shown_once(self) -> None:
+        self.rules(PNPM)
+        env.update_state(self.project, lambda st: st.update({"recovery_stopped_ids": ["R-3f2a9c"]}))
+        self.assertIn("interrupted change", self.start().get("systemMessage", ""))
+        self.session = OTHER
+        self.assertNotIn("interrupted change", self.start().get("systemMessage", ""))
+
+    def test_stopped_recovery_notice_on_resume_reaches_first_prompt(self) -> None:
+        self.rules(PNPM)
+        self.start()
+        env.update_state(self.project, lambda st: st.update({"recovery_stopped_ids": ["R-3f2a9c"]}))
+        self.assertIn("interrupted change", self.context(self.start("resume")))
+        self.assertIn("interrupted change", self.context(self.prompt("hello")))
+        self.assertNotIn("interrupted change", self.context(self.start("compact")))
+
+    def test_required_command_does_not_pause_itself(self) -> None:
+        self.rules(block("R-7e5700", "Test before running npm scripts", scope="commands `npm *`",
+                         requires="`npm test`"))
+        self.edited()
+        self.assertEqual(self.decision(self.bash("npm test")), "")
+        self.assertEqual(self.decision(self.bash("npm run build")), "deny")
+
+    def test_edit_outside_project_is_not_the_last_edit(self) -> None:
+        self.rules(LINT)
+        self.ran("make lint")
+        self.out("PostToolUse", "post_tool_use_edit.json",
+                 tool_input={"file_path": str(self.tmp / "elsewhere.txt"), "old_string": "a", "new_string": "b"})
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "")
+
+    def test_long_requires_glob_does_not_lose_the_record(self) -> None:
+        self.rules(LINT + "\n" + block("R-10b600", "Odd rule", scope="commands `git commit *`",
+                                        requires="`make l" + "*" * 1100 + "t`"))
+        self.edited()
+        self.ran("make lint")
+        reason = self.reason(self.bash("git commit -m x"))
+        self.assertIn("R-10b600", reason)
+        self.assertNotIn("R-0b1c2d", reason)
+
+    def test_non_string_agent_id_is_its_own_agent(self) -> None:
+        self.rules(PNPM)
+        self.assertEqual(self.decision(self.bash("npm i")), "deny")
+        self.assertEqual(self.decision(self.bash("npm i", agent_id=123)), "deny")
+
+    def test_staged_outside_the_project_folder_does_not_count(self) -> None:
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        app = repo / "app"
+        (app / ".claude" / "project-memory").mkdir(parents=True)
+        (app / ".claude" / "project-memory" / "permanent.md").write_text("# Permanent rules\n\n" + LINT,
+                                                                         encoding="utf-8")
+        (repo / "other.txt").write_text("o\n", encoding="utf-8")
+        self.git("add", "other.txt", cwd=repo)
+        self.project = app
+        os.environ["CLAUDE_PROJECT_DIR"] = str(app)
+        self.start()
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "")
+
+    def test_long_why_is_not_cut(self) -> None:
+        why = "because " + "reason " * 60 + "END"
+        self.rules(block("R-000001", "Global rule", why=why))
+        self.assertIn("END", self.context(self.start()))
+
+    def test_big_command_without_path_rules_is_fast(self) -> None:
+        import time
+        self.rules(PNPM)
+        command = "echo " + " ".join("arg%d/x.ts" % k for k in range(20000))
+        began = time.perf_counter()
+        self.bash(command)
+        self.assertLess(time.perf_counter() - began, 1.0)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

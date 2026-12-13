@@ -77,7 +77,8 @@ def _line(rule: Any, satisfy: Optional[Sequence[str]] = None) -> str:
     if rule.source:  # cited, never quoted
         text = "- %s." % _cite(rule)
     else:
-        text = "- %s: %s" % (rule.id, _one(rule.title))
+        title = _one(rule.title)
+        text = "- %s: %s%s" % (rule.id, title, "" if title.endswith((".", "!", "?")) else ".")
         if rule.why:
             text += " Why: %s" % _one(rule.why)
         if rule.until:
@@ -92,21 +93,22 @@ def _more(n: int, what: str = "rule") -> str:
     return "- %d more %s%s not shown; run `nsit list` to see them." % (n, what, "" if n == 1 else "s")
 
 
-def _fit(header: str, lines: Sequence[Tuple[str, str]], budget: int) -> Tuple[str, List[str]]:
+def _fit(header: str, lines: Sequence[Tuple[str, str]], budget: int,
+         more: Callable[[int], str] = _more) -> Tuple[str, List[str]]:
     """header plus the (id, line) items that fit in budget; the rest become a count. Returns
     the text and the IDs shown."""
     out, shown = [header], []
     total = len(header)
     for k, (rid, line) in enumerate(lines):
         rest = len(lines) - k - 1
-        reserve = len(_more(rest)) + 1 if rest else 0
+        reserve = len(more(rest)) + 1 if rest else 0
         if total + 1 + len(line) + reserve > budget:
             break
         out.append(line)
         shown.append(rid)
         total += 1 + len(line)
     if len(shown) < len(lines):
-        out.append(_more(len(lines) - len(shown)))
+        out.append(more(len(lines) - len(shown)))
     return "\n".join(out), shown
 
 
@@ -437,14 +439,25 @@ def _scope_hit(rule: Any, tool: str, target: Optional[str], parts: Sequence[Any]
     return any(globs.match_command(c, p) for c in rule.scope.commands for p in parts)
 
 
-def _pause_reason(found: Sequence[Tuple[Any, List[str]]]) -> str:
+def _more_paused(n: int) -> str:
+    return "- %d more rule%s also apply%s: the retry pauses again to show %s." % (
+        n, "" if n == 1 else "s", "" if n != 1 else "s", "it" if n == 1 else "them")
+
+
+def _pause_reason(found: Sequence[Tuple[Any, List[str]]]) -> Tuple[str, List[str]]:
+    """The deny reason and the IDs it lists: every rule in full if they fit, else every
+    rule in short form (ID and what satisfies it), else as many as fit, the rest counted.
+    Only listed rules count as shown, so the rest pause again."""
     head = ("[nsit] Paused once by never-say-it-twice: this action would break %s not shown yet in this "
             "session. Read %s; if the action still fits, retry it, otherwise do what %s asks." % (
                 "a project rule" if len(found) == 1 else "%d project rules" % len(found),
                 "it" if len(found) == 1 else "them", "it" if len(found) == 1 else "each")
             )
-    text, _ = _fit(head, [(r.id, _line(r, todo)) for r, todo in found], BUDGET)
-    return text
+    full = [(r.id, _line(r, todo)) for r, todo in found]
+    if len(head) + sum(1 + len(x) for _, x in full) <= BUDGET:
+        return "\n".join([head] + [x for _, x in full]), [r.id for r, _ in found]
+    short = [(r.id, "- %s: %s." % (_cite(r), "; ".join(todo))) for r, todo in found]
+    return _fit(head, short, BUDGET, _more_paused)
 
 
 def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
@@ -495,8 +508,9 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
     def change(rec: Dict[str, Any]) -> Tuple[List[Tuple[Any, List[str]]], str]:
         pause, context = decide(rec)
         if pause:
-            _mark(rec, agent, [r.id for r, _ in pause])
-            return pause, ""
+            text, ids = _pause_reason(pause)
+            _mark(rec, agent, ids)
+            return pause, text
         if not context:
             return [], ""
         what = "this file" if tool in _EDITS or tool == "Read" else "this command"
@@ -509,7 +523,7 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
         return None
     pause, text = done
     if pause:
-        return {"decision": "deny", "reason": _pause_reason(pause)}
+        return {"decision": "deny", "reason": text}
     return {"context": text} if text else None
 
 
