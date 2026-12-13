@@ -13,7 +13,8 @@ Answers (the action text is read to decide, never logged):
   PreToolUse tag "read":     additionalContext with a codeword
   PreToolUse tag "guarded":  deny / ask / crash when the Bash command or the file
                              name contains probe-deny / probe-ask / probe-crash;
-                             additionalContext with a codeword otherwise
+                             otherwise, with NSIT_PROBE containing "prectx",
+                             additionalContext with a codeword
   Stop, with NSIT_PROBE containing "stop_block": block once (stop_hook_active)
 """
 from __future__ import annotations
@@ -28,8 +29,10 @@ import time
 T0 = time.monotonic()
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "out")
 ENV_NAMES = ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "CLAUDE_PROJECT_DIR", "CLAUDE_ENV_FILE", "CLAUDECODE")
-ENUMS = ("source", "tool_name", "permission_mode", "reason", "agent_type", "hook_event_name", "trigger",
+ENUMS = ("source", "tool_name", "permission_mode", "reason", "hook_event_name", "trigger",
          "notification_type", "stop_reason")
+# agent_type can name a user-defined agent: log built-in names only, anything else as "custom".
+BUILTIN_AGENTS = ("", "general-purpose", "Explore", "Plan", "claude", "statusline-setup", "claude-code-guide")
 SOURCES = ("startup", "resume", "clear", "compact")
 BOOLS = ("stop_hook_active", "is_interrupt")
 
@@ -87,8 +90,10 @@ def main() -> None:
         if isinstance(payload.get(k), str):
             rec[k] = payload[k]
     for k in BOOLS:
-        if k in payload:
+        if isinstance(payload.get(k), bool):
             rec[k] = payload[k]
+    if isinstance(payload.get("agent_type"), str):
+        rec["agent_type"] = payload["agent_type"] if payload["agent_type"] in BUILTIN_AGENTS else "custom"
     rec["has_agent_id"] = "agent_id" in payload
     if isinstance(payload.get("session_id"), str):
         rec["session"] = short_hash(payload["session_id"])
@@ -153,7 +158,8 @@ def main() -> None:
         rec["answer"] = "block"
         out = {"decision": "block", "reason": "nsit-probe Stop: reply with the single word PLUM-GECKO, then stop."}
 
-    rec["ms"] = round((time.monotonic() - T0) * 1000, 1)
+    # Time spent in this script after the interpreter started; excludes interpreter startup.
+    rec["script_ms"] = round((time.monotonic() - T0) * 1000, 1)
     log(rec)
     if out is not None:
         sys.stdout.write(json.dumps(out))
