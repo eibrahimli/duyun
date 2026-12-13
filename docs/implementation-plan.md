@@ -86,9 +86,12 @@ store    Scope(is_global, paths, commands, keywords)
          end(root, rule_id, reason, by, evidence=None, keep_text=True); set_field(root, rule_id, key, value)
 secrets  check(texts, root) -> Verdict(status, reasons)   status: clean | secret | failed
          find(text, root) -> list[Hit(start, end, reason)]
-globs    rel_path(root, path) -> str | None; match_path(pattern, rel) -> bool; pattern_error(kind, pattern) -> str | None
-         command_parts(cmd, cwd) -> list[Part(words, joiner, folder)] | None   (None = could not parse)
-         match_command(pattern, part) -> bool   (joiner: &&, ||, ;, | or None; folder: after any cd)
+globs    rel_path(root, path) -> str | None; match_path(pattern, rel, fold=None) -> bool   (fold: ignore case, default on macOS/Windows)
+         pattern_error(kind, pattern) -> str | None
+         command_parts(cmd, cwd) -> list[Part(words, joiner, folder, needs, redirects)] | None   (None = could not parse)
+         match_command(pattern, part) -> bool   (joiner: &&, ||, ;, | or None; folder: after any cd;
+                                                 needs: indices of earlier parts that succeeded whenever this one runs, O4;
+                                                 redirects: (operator, target) pairs, kept out of words)
 similar  find(root, text, scope, limit=5) -> list[Candidate(source, text, score, labels)]
 expiry   evaluate(root, rule, state) -> Outcome(status, evidence)              status: active | expired | unclear
 stale    find_refs(root, memory) -> list[Ref(source, kind, name)]              kind: path | script | target
@@ -229,7 +232,7 @@ Deps: T01 · Files: `lib/nsit/globs.py`, `tests/test_globs.py`
   - splits on `&&`, `||`, `;`, `|` and newlines, recording which operator joins each part to the one before;
   - drops comments and line continuations;
   - skips heredoc bodies (`<<`, `<<-`, quoted or not; `<<<` takes one word);
-  - keeps redirects (`>`, `>>`) and their targets as tokens;
+  - keeps redirects (`>`, `>>`) and their targets as `(operator, target)` pairs in `redirects`, out of the words, so `npm >log install` still matches `npm install`;
   - recurses up to 3 levels into `$(...)`, backticks, double-quoted substitutions, `bash -c`/`sh -c`/`eval` strings, and `( … )` or `{ …; }` groups, while single-quoted text stays literal;
   - strips a leading `VAR=x`, `sudo`, `env`, `command`, `exec`, `time` or `nohup`, and keeps only the executable's file name;
   - follows `cd <dir>` through a chain or group, so each part knows its working folder;
@@ -284,17 +287,17 @@ Deps: T01, T05 · Files: `skills/remember/SKILL.md`, `lib/nsit/capture.py`, `tes
 - [ ] Together with T07 and T09, a lesson recorded in one session pauses the same failing command once in the next, and is never counted as a violation or blocked.
 
 ### T07 Delivery at the right moment
-Deps: T01, T03, T04 · Files: `lib/nsit/deliver.py`, `tests/test_deliver.py`
+Deps: T01, T03, T04 · Files: `lib/nsit/deliver.py`, `tests/test_deliver.py`, `lib/nsit/globs.py`, `tests/test_globs.py`
 - `SessionStart` adds the global rules (temporary first), pending notices and a one-line status. If they don't fit, the rest becomes a count plus a pointer to `nsit list`.
 - Records for instruction lines (adopted or derived) aren't injected, because their source file is already loaded. The shown-rules record is kept per `agent_id`.
 - **Where rules arrive:** prompts get rules by keyword. Read calls get rules by path, before any edit. Edit, Write and Bash get scope-only matches with their result. A rule with `paths` never arrives on a command or keyword match alone.
 - **Pause** (deny once, D3) only for a breaking action of a rule this agent hasn't been shown this session. The reason lists every rule involved and what would satisfy it, for example "run `make lint` first". Written and adopted lines are cited as file:line, not quoted.
-- **Last edit (O4):** Claude's last successful Edit, Write, NotebookEdit or `git add` this session. Changes already staged at `SessionStart` count as an edit made before the session. A `requires` command counts if it succeeded after the last edit, including earlier in the same `&&` chain (not across `;`, `||` or `|`). No edits and nothing staged means no pause.
+- **Last edit (O4):** Claude's last successful Edit, Write, NotebookEdit or `git add` this session. Changes already staged at `SessionStart` count as an edit made before the session. A `requires` command counts if it succeeded after the last edit, including earlier in the same `&&` chain (not across `;`, `||` or `|`): a part's `Part.needs` (T03). Extend `globs` so the body of `if a; then …; fi` and `while a; do …; done` needs the condition `a` (T03 leaves `then`, `do` and `fi` as plain parts). No edits and nothing staged means no pause.
 - Never pause for rules already shown, on Read, for scope-only matches, or on commands that can't be parsed.
 - **Resume (V4):** `SessionStart` context on `resume` doesn't always reach Claude. Everything it adds on `resume` is also queued in the session file, and the first `UserPromptSubmit` of that session adds it again, once, within that hook's limit (the rest as a count plus a pointer to `nsit list`).
 - [ ] An `api/**` rule appears when reading `api/x.ts`, but not for `web/y.ts` and not at start. A new file written under `api/` gets the rule with the result, without a pause. A keyword rule appears only on matching prompts. An `api/**` rule with keyword "validation" and command `npm *` stays out of a prompt about validation that names no `api/` path and out of `npm install` in `web/`, but applies to `cd api && npm install`.
 - [ ] `npm install` pauses once for an unseen "use pnpm" rule; a retry passes the pause.
-- [ ] For "run `make lint` before `git commit *`": no pause when lint succeeded after the last edit, or in `make lint && git commit`; a pause when an edit came after lint, in `make lint; git commit`, or with changes staged before the session; no pause with no edits and nothing staged.
+- [ ] For "run `make lint` before `git commit *`": no pause when lint succeeded after the last edit, in `make lint && git commit`, or in `if make lint; then git commit; fi`; a pause when an edit came after lint, in `make lint; git commit`, or with changes staged before the session; no pause with no edits and nothing staged.
 - [ ] A subagent gets its own pause. Two parallel sessions keep separate shown rules, pauses and edit tracking (RF6). Global rules return after `/compact`. After a `resume`, the first prompt carries what `SessionStart` added on that resume, and later prompts don't (V4). 50 global rules fit within the limits.
 
 ### T08 Temporary rules and expiry
