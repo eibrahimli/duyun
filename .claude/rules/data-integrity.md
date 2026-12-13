@@ -5,25 +5,31 @@ paths:
 ---
 # Data integrity
 
-Memory files belong to the user. A hand edit or a git merge is as valid as an `nsit` write and must survive every operation. The plan sets the basics (lock, re-read, hash check, `os.replace`, append-only history, conflict markers, byte-identical round trips: T01, T04); these rules fill the gaps.
+Memory files belong to the user. A hand edit or a git merge is as valid as an `nsit` write and must survive every operation. The plan sets the basics (lock, re-read, hash check, `os.replace`, append-only history, conflict markers, byte-identical round trips: T01, T04). These rules add what must hold when an operation is refused or interrupted. The target is a killed process (timeout, Ctrl-C, crash), not power loss.
 
-## Refused means unchanged
+## Guarantees
 
-- A store or CLI write runs every check before its first byte is written. When it is refused or fails, memory, history and state files are byte-identical to how they were after any pending write was finished (below), and tests compare hashes. Hook bookkeeping that the plan requires on a denial, such as recording a pause, is not a refusal.
-- Never tidy what a person wrote: derived IDs, missing fields, duplicates and odd formatting are handled in memory, not rewritten.
+- **Refused means unchanged:** a store or CLI write runs every check before its first byte is written. When it is refused or fails, memory, history and state files are byte-identical, apart from finishing an earlier interrupted write and T01 housekeeping (purges, corrupt-state reset, temp cleanup). Tests compare hashes.
+- **Interrupted means recoverable:** after a crash at any point, the next locked operation leaves every rule in exactly one place, loses no text, and never writes over a change a person made in between. If it can't finish safely, it changes nothing more and stores a notice for the next hook that can show it (T07).
+- **Hands off:** never tidy what a person wrote (derived IDs, missing fields, duplicates, odd formatting); new blocks follow the file's existing line endings.
 
-## Interrupted writes recover
+## Suggested mechanism, for T04
 
-- One lock per process: `env` provides a re-entrant lock (one file descriptor, a depth count) that `store` and `update_state` both use, because a second `flock` on a new descriptor in the same process blocks forever.
-- Single-file write: the temporary file goes in `.state/` (created as in T01 if missing) with an `nsit-tmp-` prefix, takes the target's file mode, is `fsync`ed, then `os.replace`d into place. Cleanup under the lock deletes only `nsit-tmp-` files that no pending record names.
-- Any operation that writes more than one file (`end`, `replace`, expiry, an exception used under D10) prepares first and replaces second, under the lock:
-  1. Build every new file in full as an `nsit-tmp-` file. Reason, evidence and the new rule live in these files, never in state.
-  2. Record the pending write in `state.json`: the operation's rule ID and, for each target, its path, its current hash and its prepared file's path. This is the one addition to what `state.json` holds, and it stays within T01's kinds.
-  3. Replace each target, history first, then clear the record.
-- The next locked operation finishes a pending record before anything else. For each target: if the prepared file still exists and the target's hash matches the recorded one, replace it; if the prepared file is gone, that step is done; if the target has changed since (a hand edit, conflict markers), stop: leave every target as it is, drop the record and its prepared files, and show a notice naming the rule (a rule left in both files is then a D2 duplicate). Recovery replaces whole files after a hash check, so it never parses, never appends twice and never drops a block.
-- Readers that find a pending record read the prepared file in place of each target not yet replaced, so a rule never shows in two places.
-- If the record itself is lost (hand-edited state reset as corrupt) halfway, a rule may sit in both files. It then loads as a duplicate ID with a notice (D2), and nothing is lost.
+- Do slow work (git, `.env`, `secrets.check`) before taking the lock. Under the lock, re-read, compare hashes and retry from the start if anything changed.
+- Build every new file in full as `.state/nsit-tmp-*`, then record the pending write in `state.json`: rule ID, each target's path, its hash (or "absent") and its prepared file, in replace order. File hashes are already kept in state by the staleness cache (T10).
+- Replace order errs towards keeping text and towards enforcing: files that gain text first, the file that loses a block last; a D10 exception is used up in the session file before history records it.
+- Re-hash each target just before replacing it. Clear the record in the same atomic `state.json` write that saves the operation's own state changes; `state.json` is never a prepared target.
+- Recovery checks every remaining target before replacing any. It proceeds only if each still has the recorded hash; otherwise it drops the record first, then the prepared files.
 
-## Fixtures
+## Pitfalls
 
-- Build CRLF and invalid-UTF-8 variants of fixtures at test time, so git and editors can't normalise them. Test interruption by stopping between steps 2 and 3 and between the two replacements, then checking that the next operation recovers with nothing lost and nothing duplicated, and that a hand edit made in between stops the recovery.
+- A re-entrant lock (one file descriptor, a depth count) avoids self-deadlock between `store` and `update_state`. Recovery and temp cleanup run only on the outermost acquire, never inside an operation holding its own record.
+- After `flock`, check that the locked file is still the one at `.state/lock` (`fstat` against `lstat`). If `.state/` was deleted, retry.
+- Recovery trusts nothing in `state.json`: targets must be the three memory files or `.state/session-*.json`, prepared files must be regular `.state/nsit-tmp-*` files, and a target that became a symlink counts as changed.
+- Readers don't lock. They use a prepared file only if it exists and its target still has the recorded hash; otherwise, including when the file vanishes mid-read, they read the target.
+- Temp files hold full copies of memory files, which may include a secret a person added by hand. Delete leftovers at `SessionStart`. A new file gets normal permissions, not `mkstemp`'s 0600; an existing file keeps its mode.
+
+## Tests
+
+- Build CRLF and invalid-UTF-8 variants of fixtures at test time, so git and editors can't normalise them.
+- Interrupt at every step: while preparing, after recording, between replacements (including a three-file `replace`), before clearing, and during recovery itself. Check each case: nothing lost, nothing duplicated, a hand edit in between stops recovery, and a reader running meanwhile sees each rule once.
