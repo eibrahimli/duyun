@@ -5,6 +5,7 @@ Until the CLI module exists (T05), only `nsit --version` works.
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 
@@ -13,8 +14,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath
 
 def main(argv: list) -> int:
     try:
-        from nsit import cli
-    except ImportError:
+        cli = importlib.import_module("nsit.cli")
+    except ModuleNotFoundError as e:
+        if e.name != "nsit.cli":  # a broken cli.py must not look like a missing one
+            raise
         cli = None
     if cli is not None:
         return cli.main(argv)

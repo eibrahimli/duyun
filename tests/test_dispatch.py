@@ -201,6 +201,13 @@ class MergeTest(ProjectCase):
         self.assertEqual(out["hookSpecificOutput"]["additionalContext"],
                          "[nsit] 1 more not shown; run `nsit list`.")
 
+    def test_long_deny_reason_is_shortened_not_hidden(self) -> None:
+        out = self.run_event("PreToolUse", [lambda p, r: {"decision": "deny", "reason": "why " * 2000}])
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertTrue(reason.startswith("why why"))
+        self.assertTrue(reason.endswith("…"))
+        self.assertLessEqual(len(reason), 4000)
+
     def test_events_render(self) -> None:
         for event in ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure"):
             out = self.run_event(event, [ctx("c"), lambda p, r: {"decision": "deny", "reason": "r"}])
@@ -239,6 +246,13 @@ class NsitAndManifestTest(ProjectCase):
         res = subprocess.run([str(SOLUTION / "bin" / "nsit"), "frobnicate"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(res.returncode, 2)
+
+    def test_nsit_broken_cli_is_not_hidden(self) -> None:
+        plugin = copy_plugin(self.tmp)
+        (plugin / "lib" / "nsit" / "cli.py").write_text("import no_such_module_nsit\n", encoding="utf-8")
+        res = subprocess.run([str(plugin / "bin" / "nsit"), "--version"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotIn(res.returncode, (0, 2))
 
     def test_manifests(self) -> None:
         with open(SOLUTION / ".claude-plugin" / "plugin.json", encoding="utf-8") as f:

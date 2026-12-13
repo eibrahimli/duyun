@@ -66,6 +66,14 @@ def fit(items: Sequence[str], limit: int) -> str:
     return "\n\n".join(shown)
 
 
+def fit_reason(reasons: Sequence[str], limit: int) -> str:
+    """Like fit, but a decision always says why: a first reason that is too long is
+    shortened instead of becoming a count."""
+    if reasons and len(reasons[0]) > limit:
+        return reasons[0][:limit - 1] + "…"
+    return fit(reasons, limit)
+
+
 def _texts(value: Any) -> List[str]:
     if isinstance(value, str):
         return [value] if value else []
@@ -124,13 +132,13 @@ def render(event: str, results: Sequence[Any]) -> Optional[Dict[str, Any]]:
         specific: Dict[str, Any] = {"hookEventName": event}
         if event == "PreToolUse" and (denies or asks):
             specific["permissionDecision"] = "deny" if denies else "ask"
-            specific["permissionDecisionReason"] = fit(denies or asks, limit)
+            specific["permissionDecisionReason"] = fit_reason(denies or asks, limit)
         if context:
             specific["additionalContext"] = fit(context, limit)
         if len(specific) > 1:
             out["hookSpecificOutput"] = specific
     elif event == "Stop" and blocks:
-        out.update({"decision": "block", "reason": fit(blocks, limit)})
+        out.update({"decision": "block", "reason": fit_reason(blocks, limit)})
     return out or None
 
 
