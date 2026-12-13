@@ -273,7 +273,7 @@ class _Cmd:
 
 
 class _Group:
-    __slots__ = ("subshell", "body", "depth", "subs", "bg", "neg")
+    __slots__ = ("subshell", "body", "depth", "subs", "bg", "neg", "redirects")
 
     def __init__(self, subshell: bool, body: List[Tuple[Optional[str], Any]], depth: int) -> None:
         self.subshell = subshell
@@ -282,6 +282,7 @@ class _Group:
         self.subs = []  # type: List[Tuple[Any, int]]
         self.bg = False
         self.neg = False  # preceded by !
+        self.redirects = ()  # type: Tuple[Tuple[str, str], ...]  # after the ) or }
 
 
 class _Parser:
@@ -339,6 +340,7 @@ class _Parser:
                 raise _Fail
             if group is not None:
                 group.subs = subs
+                group.redirects = _redirects(toks)
                 return group, sep
             return (_Cmd(toks, subs) if toks else None), sep
 
@@ -400,14 +402,14 @@ class _Parser:
                     raise _Fail
                 target = self.redirect("", toks, depth, subs)
             else:
-                if group is not None and not target:
-                    raise _Fail
                 text, qpos = self.word(depth, subs)
                 if (not target and text.isdigit() and qpos == len(text)
                         and self.i < n and s[self.i] in "<>"
                         and s[self.i + 1:self.i + 2] != "("):
                     target = self.redirect(text, toks, depth, subs)
                     continue
+                if group is not None and not target:
+                    raise _Fail  # only redirects may follow a group
                 toks.append([text, "t" if target else "w", qpos])
                 target = False
 
@@ -666,14 +668,14 @@ def _split_string(value: str) -> List[List[Any]]:
     return [[t[0], "w", t[2]] for t in seq[0][1].tokens]  # env passes > on as a word
 
 
+def _redirects(tokens: List[List[Any]]) -> Tuple[Tuple[str, str], ...]:
+    """(operator, target) pairs; the parser always puts a target after an operator."""
+    return tuple((t[0], tokens[k + 1][0]) for k, t in enumerate(tokens) if t[1] == "r")
+
+
 def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], ...]]:
     """Words of one command, without assignments, wrappers or redirects; and its redirects."""
-    toks, redirects = [], []  # type: List[List[Any]], List[Tuple[str, str]]
-    for k, t in enumerate(tokens):
-        if t[1] == "r":
-            redirects.append((t[0], tokens[k + 1][0]))  # the parser always gives a target
-        elif t[1] == "w":
-            toks.append(t)
+    toks = [t for t in tokens if t[1] == "w"]
     i, split = 0, True
     while i < len(toks):
         text, kind, qpos = toks[i]
@@ -694,7 +696,7 @@ def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], .
     words = [t[0] for t in toks[i:]]
     if words:
         words[0] = _basename(words[0])
-    return words, tuple(redirects)
+    return words, _redirects(tokens)
 
 
 def _inline_script(words: List[str]) -> Optional[str]:
@@ -786,6 +788,8 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
             after, own = _flatten(item.body, item.depth, here, needs, out, later)
             if len(out) > first:
                 out[first] = out[first]._replace(joiner=joiner)
+            for i in range(first, len(out)):  # the group's output goes where it is redirected
+                out[i] = out[i]._replace(redirects=out[i].redirects + item.redirects)
             later.extend((sub, d, here, needs) for sub, d in item.subs)
             moved = not (item.subshell or piped) and after != here
             if moved:

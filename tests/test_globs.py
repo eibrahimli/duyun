@@ -255,6 +255,19 @@ class CommandParts(unittest.TestCase):
         for p in ("npm install > log", "cat < in"):
             self.assertIsNotNone(globs.pattern_error("command", p), p)
 
+    def test_group_redirects_reach_the_commands_inside(self) -> None:
+        def reds(cmd: str) -> list:
+            return [(p.words[0], p.redirects) for p in self.parts(cmd)]
+        self.assertEqual(reds("(echo hello) >out"), [("echo", ((">", "out"),))])
+        self.assertEqual(reds("{ echo hello; } >>out"), [("echo", ((">>", "out"),))])
+        self.assertEqual(reds("{ a > x; b; } 2>err"),
+                         [("a", ((">", "x"), ("2>", "err"))), ("b", (("2>", "err"),))])
+        self.assertEqual(reds("(a; (b) > in) > out"),
+                         [("a", ((">", "out"),)), ("b", ((">", "in"), (">", "out")))])
+        self.assertEqual(reds("(echo $(c)) > out"), [("echo", ((">", "out"),)), ("c", ())])
+        self.assertEqual(reds("{ cat; } <<EOF\nbody\nEOF"), [("cat", (("<<", "EOF"),))])
+        self.assertIsNone(globs.command_parts("(a) b", "."))
+
     def test_prefixes_are_stripped(self) -> None:
         for cmd in ("A=1 B='x y' npm i", "sudo npm i", "sudo -E -u root npm i", "env -i A=1 npm i",
                     "command npm i", "exec -a x npm i", "time -p npm i", "nohup npm i",
