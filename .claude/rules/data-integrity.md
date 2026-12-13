@@ -16,7 +16,8 @@ Memory files belong to the user. A hand edit or a git merge is as valid as an `n
 ## Suggested mechanism, for T04
 
 - Do slow work (git, `.env`, `secrets.check`) before taking the lock. Under the lock, re-read, compare hashes and retry from the start if anything changed.
-- Build every new file in full as `.state/nsit-tmp-*`, then record the pending write in `state.json`: rule ID, each target's path, its hash (or "absent") and its prepared file, in replace order. File hashes are already kept in state by the staleness cache (T10).
+- Before any `nsit-tmp-*` file is written, `secrets.check` passes on every piece of text the operation adds (new rule, moved block, reason, evidence). A hit or a failed check writes nothing, not even a temporary file. Text copied unchanged from the current file is the user's own (T11 reports it; D6).
+- Build every new file in full as `.state/nsit-tmp-*`, then record the pending write in `state.json`: rule ID, each target's path, its hash (or "absent") and its prepared file, in replace order (file hashes are allowed in state, T01).
 - Replace order errs towards keeping text and towards enforcing: files that gain text first, the file that loses a block last; a D10 exception is used up in the session file before history records it.
 - Re-hash each target just before replacing it. A mismatch before the first replacement means retry from the start; any failure after it is an interrupted write: keep the record and leave it to recovery. Clear the record in the same atomic `state.json` write that saves the operation's own state changes; `state.json` is never a prepared target.
 - Recovery checks every remaining target before replacing any. It proceeds only if each still has the recorded hash; otherwise it drops the record first, then the prepared files.
