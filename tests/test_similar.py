@@ -286,3 +286,13 @@ class SecondReviewRegressionTests(SimilarCase):
         self.assertTrue(similar.scopes_overlap(braces, Scope(False, ("lib/a/**",))))
         self.assertTrue(similar.scopes_overlap(braces, Scope(False, ("src/x.ts",))))
         self.assertTrue(similar.scopes_overlap(Scope(False, ("*/{a,b}/**",)), Scope(False, ("web/**",))))
+
+
+class BraceLimitTests(SimilarCase):
+    def test_expansion_never_passes_the_limit(self) -> None:
+        many = "{%s}/x/**" % ",".join("d%d" % n for n in range(90))
+        self.assertLessEqual(len(similar._expand(many)), similar.MAX_ALTERNATIVES)
+        nested = "{a,b,c,d,e,f,g,h}/{a,b,c,d,e,f,g,h}/{a,b,c}/**"
+        self.assertLessEqual(len(similar._expand(nested)), similar.MAX_ALTERNATIVES)
+        # past the limit the group stays unexpanded, so it overlaps conservatively
+        self.assertTrue(similar.scopes_overlap(Scope(False, (many,)), Scope(False, ("web/**",))))

@@ -340,10 +340,11 @@ def _expand(pattern: str) -> List[str]:
     while todo:
         p = todo.pop()
         m = _BRACE.search(p)
-        if m is None or len(out) + len(todo) >= MAX_ALTERNATIVES:
-            out.append(p)
+        alts = m.group(1).split(",") if m else []
+        if m is None or len(out) + len(todo) + len(alts) > MAX_ALTERNATIVES:
+            out.append(p)  # unexpanded: the group ends the fixed prefix, so it overlaps conservatively
             continue
-        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(","))
+        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in alts)
     return out
 
 
