@@ -1,5 +1,8 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "Learns project rules while you work, ends them when their condition is met, brings them back only where they apply, and blocks rules that keep getting broken. Never keeps a secret.",
+  "author": {
+    "name": "eibrahimli"
+  }
 }
