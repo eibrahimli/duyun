@@ -8,7 +8,7 @@ import os
 
 from support import SOLUTION, ProjectCase, fixture, run_hook
 
-from nsit import env
+from nsit import deliver, env
 
 SESSION = "00000000-0000-4000-8000-000000000001"
 OTHER = "00000000-0000-4000-8000-000000000002"
@@ -312,9 +312,12 @@ class Pauses(DeliverCase):
     def test_odd_payloads_do_not_crash(self) -> None:
         self.rules(PNPM + "\n" + API)
         for tool_input in (None, "npm i", {"command": 3}, {"file_path": None}, {"command": "\udcff npm i"}):
-            self.raw("PreToolUse", "pre_tool_use_bash.json", tool_input=tool_input)
-            self.raw("PreToolUse", "pre_tool_use_read.json", tool_input=tool_input)
-            self.raw("PostToolUse", "post_tool_use_bash.json", tool_input=tool_input)
+            for handler, name in ((deliver.on_pre_tool, "pre_tool_use_bash.json"),
+                                  (deliver.on_pre_tool, "pre_tool_use_read.json"),
+                                  (deliver.on_post_tool, "post_tool_use_bash.json"),
+                                  (deliver.on_failure, "post_tool_use_failure_bash.json")):
+                payload = dict(fixture(name), cwd=str(self.project), tool_input=tool_input)
+                handler(payload, self.project)  # raises if a handler can't cope
         done = run_hook("PreToolUse", b"\xff\xfe{")
         self.assertEqual((done.returncode, done.stdout), (0, b""))
         self.raw("UserPromptSubmit", "user_prompt_submit.json", prompt=None)
@@ -492,9 +495,8 @@ class ReviewFindings(DeliverCase):
                                         requires="`make l" + "*" * 1100 + "t`"))
         self.edited()
         self.ran("make lint")
-        reason = self.reason(self.bash("git commit -m x"))
-        self.assertIn("R-10b600", reason)
-        self.assertNotIn("R-0b1c2d", reason)
+        # state keys are hashes now, so even a glob too long for state counts once it ran
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "")
 
     def test_non_string_agent_id_is_its_own_agent(self) -> None:
         self.rules(PNPM)
@@ -536,6 +538,134 @@ class ReviewFindings(DeliverCase):
         self.assertLessEqual(len(out.get("systemMessage", "")), 8000)
         self.assertIn("more notice", self.context(out))
         self.assertIn("R-000000", self.context(out))
+
+
+# ---------------------------------------------------------------- second review
+
+class SecondReview(DeliverCase):
+    def test_long_requires_pause_lifts_on_retry(self) -> None:
+        reqs = ", ".join("`make t%d %s`" % (k, "x" * 290) for k in range(10))
+        self.rules(block("R-aaaaaa", "Check before push", scope="commands `git push *`", requires=reqs))
+        self.edited()
+        out = self.bash("git push")
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("R-aaaaaa", self.reason(out))
+        self.assertLessEqual(len(self.reason(out)), 4000)
+        self.assertEqual(self.bash("git push"), {})
+
+    def test_rule_too_long_to_show_whole_is_shown_once(self) -> None:
+        self.rules(block("R-dddddd", "T" + "t" * 999, why="w" * 1100, scope="commands `npm *`")
+                   + "- until: date 2099-01-01 " + "u" * 1000 + "\n")
+        first = self.context(self.bash("npm i"))
+        self.assertIn("R-dddddd", first)
+        self.assertIn("nsit list", first)
+        self.assertLessEqual(len(first), 4000)
+        self.assertEqual(self.bash("npm i"), {})
+
+    def test_secret_in_requires_never_reaches_state(self) -> None:
+        tok = "ghp_" + "A1b2C3d4" * 5
+        self.rules(block("R-bbbbbb", "Check", scope="commands `git commit *`",
+                         requires="`curl -H token:%s https://x/check`" % tok))
+        self.edited()
+        self.ran("curl -H token:%s https://x/check" % tok)
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "", "the required command still counts")
+        data = (self.mem / ".state" / ("session-%s.json" % SESSION)).read_text(encoding="utf-8")
+        self.assertNotIn(tok, data)
+        self.assertNotIn("curl", data)
+
+    def test_required_command_that_never_ran_is_not_credited(self) -> None:
+        self.rules(LINT)
+        self.edited()
+        self.ran("[ -f Makefile ] || exit 0; make lint")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_background_or_interrupted_run_is_not_credited(self) -> None:
+        self.rules(LINT)
+        self.edited()
+        self.out("PostToolUse", "post_tool_use_bash.json",
+                 tool_input={"command": "make lint", "run_in_background": True})
+        self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "make lint"},
+                 tool_response={"stdout": "", "stderr": "", "interrupted": True, "isImage": False})
+        self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "make lint"},
+                 tool_response={"backgroundTaskId": "b1"})
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_background_git_add_still_counts_as_edit(self) -> None:
+        self.rules(LINT)
+        self.ran("make lint")
+        self.out("PostToolUse", "post_tool_use_bash.json",
+                 tool_input={"command": "git add a.txt", "run_in_background": True})
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_required_command_counts_only_in_the_same_folder(self) -> None:
+        self.rules(LINT)
+        (self.project / "web").mkdir()
+        self.edited()
+        self.ran("cd web && make lint")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_required_command_in_chain_counts_only_in_the_same_folder(self) -> None:
+        self.rules(LINT)
+        (self.project / "web").mkdir()
+        self.edited()
+        self.assertEqual(self.decision(self.bash("cd web && make lint && cd .. && git commit -m x")), "deny")
+
+    def test_required_command_in_the_same_subfolder(self) -> None:
+        self.rules(LINT)
+        (self.project / "web").mkdir()
+        self.edited()
+        self.ran("cd web && make lint")
+        self.assertEqual(self.decision(self.bash("cd web && git commit -m x")), "")
+
+    def prompt_rule(self) -> None:
+        self.rules(block("R-cccccc", "Validate", scope="paths `api/**`; keywords validation"))
+
+    def test_prompt_paths_with_at_mention(self) -> None:
+        self.prompt_rule()
+        self.assertIn("R-cccccc", self.context(self.prompt("fix validation in @api/x.ts")))
+
+    def test_prompt_absolute_path_under_root_with_spaces(self) -> None:
+        self.prompt_rule()
+        self.assertIn(" ", str(self.project))
+        self.assertIn("R-cccccc", self.context(self.prompt("fix validation in %s/api/x.ts" % self.project)))
+
+    def test_prompt_markdown_link(self) -> None:
+        self.prompt_rule()
+        self.assertIn("R-cccccc", self.context(self.prompt("validation: see [x](api/x.ts)")))
+
+    def spaced_rule(self) -> None:
+        self.rules(block("R-ffffff", "Spaced", scope="paths `api/my file.ts`; keywords validation"))
+
+    def test_prompt_quoted_path_with_space(self) -> None:
+        self.spaced_rule()
+        self.assertIn("R-ffffff", self.context(self.prompt('validation in "api/my file.ts" please')))
+
+    def test_prompt_backticked_path_with_space(self) -> None:
+        self.spaced_rule()
+        self.assertIn("R-ffffff", self.context(self.prompt("validation in `api/my file.ts` please")))
+
+    def test_prompt_escaped_space(self) -> None:
+        self.spaced_rule()
+        self.assertIn("R-ffffff", self.context(self.prompt("validation in api/my\\ file.ts please")))
+
+    def test_multi_word_keyword_across_lines(self) -> None:
+        self.rules(block("R-eeeeee", "Errors", scope="keywords error handling"))
+        self.assertIn("R-eeeeee", self.context(self.prompt("improve error\n  handling")))
+
+    def test_odd_tool_names_fail_quietly(self) -> None:
+        from nsit import deliver
+        self.rules(LINT + "\n" + API)
+        for name in (["Bash"], {"x": 1}, 3, None):
+            payload = {"session_id": SESSION, "cwd": str(self.project), "tool_name": name,
+                       "tool_input": {"command": "git add x", "file_path": "api/x.ts"}}
+            self.assertIsNone(deliver.on_pre_tool(payload, self.project))
+            self.assertIsNone(deliver.on_post_tool(payload, self.project))
+            self.assertIsNone(deliver.on_failure(payload, self.project))
+
+    def test_count_wording(self) -> None:
+        from nsit import deliver
+        self.assertIn("1 more rule also applies:", deliver._more_paused(1))
+        self.assertIn("2 more rules also apply:", deliver._more_paused(2))
 
 
 if __name__ == "__main__":

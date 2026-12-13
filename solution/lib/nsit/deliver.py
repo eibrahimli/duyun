@@ -93,6 +93,9 @@ def _more(n: int, what: str = "rule") -> str:
     return "- %d more %s%s not shown; run `nsit list` to see them." % (n, what, "" if n == 1 else "s")
 
 
+_CUT = " … (cut short here; `nsit list` shows it in full)"
+
+
 def _fit(header: str, lines: Sequence[Tuple[str, str]], budget: int,
          more: Callable[[int], str] = _more) -> Tuple[str, List[str]]:
     """header plus the (id, line) items that fit in budget; the rest become a count. Returns
@@ -103,6 +106,11 @@ def _fit(header: str, lines: Sequence[Tuple[str, str]], budget: int,
         rest = len(lines) - k - 1
         reserve = len(more(rest)) + 1 if rest else 0
         if total + 1 + len(line) + reserve > budget:
+            if k == 0:  # one item too long for any budget: cut it, or it would never be shown
+                room = budget - total - 1 - reserve - len(_CUT)
+                if room > 40:
+                    out.append(line[:room].rstrip() + _CUT)
+                    shown.append(rid)
             break
         out.append(line)
         shown.append(rid)
@@ -167,12 +175,36 @@ def _keyword_hit(rule: Any, text: str) -> bool:
     return False
 
 
+_QUOTED = re.compile(r"`([^`\n]+)`|\"([^\"\n]+)\"|'([^'\n]+)'")
+_BREAK = re.compile(r"[\s()\[\]<>]+")
+_ESCAPED_SPACE = "\x00"
+
+
+def _prompt_words(root: Path, text: str) -> List[str]:
+    """Words of a prompt that may name a path: quoted or backticked spans whole, the rest
+    split on spaces and brackets (so ``[x](api/x.ts)`` gives ``api/x.ts``), with ``\ ``
+    kept as a space, a leading ``@`` dropped and the project folder taken off absolute
+    paths first (it may hold spaces)."""
+    base = str(root).rstrip("/") + "/"
+    text = text.replace(base, "")
+    words = []  # type: List[str]
+    for m in _QUOTED.finditer(text):
+        words.append(next(g for g in m.groups() if g is not None))
+    rest = _QUOTED.sub(" ", text).replace("\\ ", _ESCAPED_SPACE)
+    words += [w.replace(_ESCAPED_SPACE, " ") for w in _BREAK.split(rest)]
+    out = []
+    for word in words:
+        word = word.strip(_STRIP).rstrip(".").lstrip("@").strip(_STRIP)
+        if word:
+            out.append(word)
+    return out
+
+
 def _prompt_paths(root: Path, text: str) -> List[str]:
     from . import globs
     out = []
-    for word in text.split():
-        word = word.strip(_STRIP).rstrip(".")
-        if not word or "://" in word or not _PATHISH.search(word):
+    for word in _prompt_words(root, text):
+        if "://" in word or not _PATHISH.search(word):
             continue
         rel = globs.rel_path(root, word)
         if rel not in (None, "."):
@@ -217,21 +249,36 @@ def _is_git_add(part: Any) -> bool:
     return k < len(words) and words[k] in ("add", "stage")
 
 
-def _requires_met(req: str, i: int, parts: Sequence[Any], track: Dict[str, Any]) -> bool:
-    """Whether required command glob ``req`` succeeded after the last edit before part i:
-    earlier in the same && chain (Part.needs), or in an earlier tool call."""
+def _done_key(root: Path, req: str, folder: Optional[str]) -> Optional[str]:
+    """State key for "required command req succeeded in this folder": a hash, because a
+    hand-written requires glob may hold a secret. None when the folder is unknown."""
+    from . import globs
+    if folder is None:
+        return None
+    rel = globs.rel_path(root, folder)
+    where = rel if rel is not None else "abs:" + folder
+    return hashlib.sha256(("done\0%s\0%s" % (req, where)).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _requires_met(root: Path, req: str, i: int, parts: Sequence[Any], track: Dict[str, Any]) -> bool:
+    """Whether required command glob ``req`` succeeded after the last edit before part i,
+    in the same folder: earlier in the same && chain (Part.needs), or in an earlier tool
+    call."""
     from . import globs
     edits = [j for j in range(i) if _is_git_add(parts[j])]
     last = max(edits) if edits else None
-    if any(globs.match_command(req, parts[j]) and (last is None or j > last) for j in parts[i].needs):
+    folder = parts[i].folder
+    if folder is not None and any(globs.match_command(req, parts[j]) and parts[j].folder == folder
+                                  and (last is None or j > last) for j in parts[i].needs):
         return True
     if edits:
         return False
     edit_seq = track.get("last_edit_seq")
     if not isinstance(edit_seq, int):
         return True  # no edit this session and nothing staged before it
-    done = track.get("done_seq_by_glob")
-    seq = done.get(req) if isinstance(done, dict) else None
+    done = track.get("done_seq_by_hash")
+    key = _done_key(root, req, folder)
+    seq = done.get(key) if isinstance(done, dict) and key is not None else None
     return isinstance(seq, int) and seq > edit_seq
 
 
@@ -402,7 +449,7 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
         return None
     prompt = payload.get("prompt")
     prompt = prompt[:MAX_PROMPT] if isinstance(prompt, str) else ""
-    text = prompt.lower()
+    text = " ".join(prompt.lower().split())  # a keyword may wrap across lines
     stopped = _stopped(root)
     rules, notices = _rules(root)
     rec = env.read_state(root, session).get("deliver")
@@ -443,7 +490,7 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- tools
 
-def _breaking(rule: Any, tool: str, target: Optional[str], parts: Sequence[Any],
+def _breaking(root: Path, rule: Any, tool: str, target: Optional[str], parts: Sequence[Any],
               paths: Sequence[List[str]], track: Dict[str, Any]) -> List[str]:
     """What this action breaks in the rule, as what would satisfy it; [] if nothing."""
     from . import globs
@@ -467,7 +514,7 @@ def _breaking(rule: Any, tool: str, target: Optional[str], parts: Sequence[Any],
             for req in rule.requires:
                 if globs.match_command(req, part):
                     continue  # the required command itself
-                if not _requires_met(req, i, parts, track):
+                if not _requires_met(root, req, i, parts, track):
                     text = "run %s first: it hasn't succeeded since the last edit" % _code(req)
                     if text not in out:
                         out.append(text)
@@ -487,8 +534,8 @@ def _scope_hit(rule: Any, tool: str, target: Optional[str], parts: Sequence[Any]
 
 
 def _more_paused(n: int) -> str:
-    return "- %d more rule%s also apply%s: the retry pauses again to show %s." % (
-        n, "" if n == 1 else "s", "" if n != 1 else "s", "it" if n == 1 else "them")
+    return "- %d more rule%s also appl%s: the retry pauses again to show %s." % (
+        n, "" if n == 1 else "s", "ies" if n == 1 else "y", "it" if n == 1 else "them")
 
 
 def _pause_reason(found: Sequence[Tuple[Any, List[str]]]) -> Tuple[str, List[str]]:
@@ -511,7 +558,7 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
     from . import globs
     tool = payload.get("tool_name")
     session = _session(payload)
-    if session is None or (tool != "Read" and tool not in _TOOLS):
+    if session is None or not isinstance(tool, str) or (tool != "Read" and tool not in _TOOLS):
         return None
     rules, _ = _rules(root)
     if not rules:
@@ -545,7 +592,7 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
         for r in may_break:
             if r.id in seen:
                 continue
-            todo = _breaking(r, tool, target, parts, paths, rec)  # type: ignore[arg-type]
+            todo = _breaking(root, r, tool, target, parts, paths, rec)  # type: ignore[arg-type]
             if todo:
                 pause.append((r, todo))
         if pause:
@@ -593,11 +640,19 @@ def _record_edit(rec: Dict[str, Any]) -> None:
     rec["seq"] = rec["last_edit_seq"] = seq + 1
 
 
+def _unfinished(payload: Dict[str, Any]) -> bool:
+    """A Bash call run in the background or interrupted: PostToolUse may come before it ends."""
+    if _tool_input(payload).get("run_in_background") is True:
+        return True
+    resp = payload.get("tool_response")
+    return isinstance(resp, dict) and (resp.get("interrupted") is True or bool(resp.get("backgroundTaskId")))
+
+
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     from . import globs
     tool = payload.get("tool_name")
     session = _session(payload)
-    if session is None:
+    if session is None or not isinstance(tool, str):
         return None
     if tool in _EDITS:
         if _target(payload, root) is not None:  # edits outside the project don't count
@@ -608,24 +663,30 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
     if not found:
         return None
     parts, ok = found
+    if _unfinished(payload):
+        ok = frozenset()  # started in the background or interrupted: its status proves nothing
     adds = [i for i, p in enumerate(parts) if _is_git_add(p)]
-    reqs = [q for q in _requires(_rules(root)[0]) if env.KINDS["glob"](q)] if ok else []
-    done = [(i, [q for q in reqs if globs.match_command(q, parts[i])]) for i in sorted(ok)]
-    done = [(i, qs) for i, qs in done if qs]
+    reqs = _requires(_rules(root)[0]) if ok else []
+    done = []  # type: List[Tuple[int, List[str]]]
+    for i in sorted(ok):
+        keys = [_done_key(root, q, parts[i].folder) for q in reqs if globs.match_command(q, parts[i])]
+        keys = [k for k in keys if k is not None]
+        if keys:
+            done.append((i, keys))
     if not adds and not done:
         return None
 
     def change(rec: Dict[str, Any]) -> None:
-        by_glob = rec.get("done_seq_by_glob") if isinstance(rec.get("done_seq_by_glob"), dict) else {}
+        by_hash = rec.get("done_seq_by_hash") if isinstance(rec.get("done_seq_by_hash"), dict) else {}
         events = sorted([(i, None) for i in adds] + done, key=lambda e: e[0])  # type: ignore[arg-type]
-        for _, qs in events:
-            if qs is None:
+        for _, keys in events:
+            if keys is None:
                 _record_edit(rec)
             else:
                 rec["seq"] = (rec.get("seq") if isinstance(rec.get("seq"), int) else 0) + 1
-                for q in qs:
-                    by_glob[q] = rec["seq"]
-        rec["done_seq_by_glob"] = by_glob
+                for k in keys:
+                    by_hash[k] = rec["seq"]
+        rec["done_seq_by_hash"] = by_hash
     _update(root, session, change)
     return None
 
@@ -634,7 +695,7 @@ def on_failure(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     """A failed command may still have staged changes before it failed: count it as an edit."""
     from . import globs
     session = _session(payload)
-    command = _command(payload) if payload.get("tool_name") == "Bash" else None
+    command = _command(payload) if payload.get("tool_name") == "Bash" and session else None
     parts = globs.command_parts(command, _cwd(payload)) if command and session else None
     if parts and any(_is_git_add(p) for p in parts):
         _update(root, session, _record_edit)  # type: ignore[arg-type]
