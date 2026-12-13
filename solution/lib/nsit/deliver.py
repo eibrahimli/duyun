@@ -34,7 +34,7 @@ BUDGET = 3000            # in other hooks (limit 4000)
 MAX_PROMPT = 20000       # characters of a prompt looked at
 MAX_PROMPT_PATHS = 100   # path-like words of a prompt resolved
 MAX_ARGS = 50            # path arguments of one command resolved
-TITLE = 200              # characters of a title, why or until shown
+TITLE = 1000             # characters of a title, why or until shown (the CLI allows 300 and 1000)
 _EDITS = frozenset({"Edit", "Write", "NotebookEdit"})
 _TOOLS = _EDITS | {"Bash"}
 _SPACE = re.compile(r"[\x00-\x1f\x7f\s]+")
@@ -121,9 +121,10 @@ def _session(payload: Dict[str, Any]) -> Optional[str]:
 
 def _agent(payload: Dict[str, Any]) -> str:
     aid = payload.get("agent_id")
-    if isinstance(aid, str) and aid:
-        return "a-" + hashlib.sha256(aid.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-    return MAIN
+    if aid is None or aid == "":
+        return MAIN
+    text = aid if isinstance(aid, str) else repr(aid)
+    return "a-" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def _tool_input(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -312,7 +313,7 @@ def _rules(root: Path) -> Tuple[List[Any], List[str]]:
 def _staged(root: Path) -> bool:
     if not env.repo_info(root).is_repo:
         return False
-    out = env.run_git(root, "diff", "--cached", "--name-only", "-z", "--no-renames")
+    out = env.run_git(root, "diff", "--cached", "--name-only", "-z", "--no-renames", "--", ".")
     return bool(out)
 
 
@@ -332,13 +333,25 @@ def _status(rules: Sequence[Any], n_global: int) -> str:
     return text + " the others arrive when their paths, commands or keywords come up. `nsit list` shows all."
 
 
+def _more_notices(n: int) -> str:
+    return "- %d more notice%s not shown; run `nsit list` to see them." % (n, "" if n == 1 else "s")
+
+
+def _notices(notices: Sequence[str], budget: int) -> str:
+    """Pending notices within budget, as one block; the rest become a count."""
+    text, _ = _fit("[nsit] Notices:", [("", "- " + _one(n, budget)) for n in notices], budget, _more_notices)
+    return text
+
+
 def _start_items(rules: Sequence[Any], notices: Sequence[str], keep: Optional[Set[str]],
                  budget: int) -> Tuple[List[str], List[str]]:
     """Status, notices and global rules (only IDs in keep, if given) within budget."""
     if not rules and not notices:
         return [], []
     glob = [r for r in _globals(rules) if keep is None or r.id in keep]
-    items = [_status(rules, len(glob))] + list(notices)
+    items = [_status(rules, len(glob))]
+    if notices:
+        items.append(_notices(notices, budget // 3))
     used = sum(len(x) + 2 for x in items)
     ids = []  # type: List[str]
     if glob:
@@ -379,7 +392,7 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
         return None
     result = {"context": "\n\n".join(items)}  # type: Dict[str, Any]
     if notices:
-        result["notice"] = list(notices)
+        result["notice"] = _notices(notices, START_BUDGET // 3)
     return result
 
 
@@ -452,6 +465,8 @@ def _breaking(rule: Any, tool: str, target: Optional[str], parts: Sequence[Any],
                     out.append(text)
         if rule.requires and any(globs.match_command(c, part) for c in rule.scope.commands):
             for req in rule.requires:
+                if globs.match_command(req, part):
+                    continue  # the required command itself
                 if not _requires_met(req, i, parts, track):
                     text = "run %s first: it hasn't succeeded since the last edit" % _code(req)
                     if text not in out:
@@ -498,6 +513,9 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
     session = _session(payload)
     if session is None or (tool != "Read" and tool not in _TOOLS):
         return None
+    rules, _ = _rules(root)
+    if not rules:
+        return None
     target = None  # type: Optional[str]
     parts = []  # type: List[Any]
     paths = []  # type: List[List[str]]
@@ -507,12 +525,14 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
         if not parsed:
             return None  # never pause or match on a command that can't be read
         parts = parsed
-        paths = [_part_paths(root, p) for p in parts]
+        if any(r.scope.paths for r in rules):  # resolving paths costs a realpath per word
+            paths = [_part_paths(root, p) for p in parts]
+        else:
+            paths = [[] for _ in parts]
     else:
         target = _target(payload, root)
         if target is None:
             return None
-    rules, _ = _rules(root)
     scoped = [r for r in rules if _scope_hit(r, tool, target, parts, paths)]
     may_break = [] if tool == "Read" else [r for r in rules if r.forbid.paths or r.forbid.commands or r.requires]
     if not scoped and not may_break:
@@ -580,7 +600,8 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
     if session is None:
         return None
     if tool in _EDITS:
-        _update(root, session, _record_edit)
+        if _target(payload, root) is not None:  # edits outside the project don't count
+            _update(root, session, _record_edit)
         return None
     command = _command(payload) if tool == "Bash" else None
     found = globs.succeeded(command, _cwd(payload)) if command else None
@@ -588,7 +609,7 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
         return None
     parts, ok = found
     adds = [i for i, p in enumerate(parts) if _is_git_add(p)]
-    reqs = _requires(_rules(root)[0]) if ok else []
+    reqs = [q for q in _requires(_rules(root)[0]) if env.KINDS["glob"](q)] if ok else []
     done = [(i, [q for q in reqs if globs.match_command(q, parts[i])]) for i in sorted(ok)]
     done = [(i, qs) for i, qs in done if qs]
     if not adds and not done:

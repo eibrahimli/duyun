@@ -472,6 +472,8 @@ class ReviewFindings(DeliverCase):
                          requires="`npm test`"))
         self.edited()
         self.assertEqual(self.decision(self.bash("npm test")), "")
+        self.session = OTHER
+        self.edited()
         self.assertEqual(self.decision(self.bash("npm run build")), "deny")
 
     def test_edit_outside_project_is_not_the_last_edit(self) -> None:
@@ -521,6 +523,15 @@ class ReviewFindings(DeliverCase):
         began = time.perf_counter()
         self.bash(command)
         self.assertLess(time.perf_counter() - began, 1.0)
+
+    def test_many_notices_stay_within_the_budget(self) -> None:
+        dupes = "".join(block("R-%06x" % k, "Dup %d" % k) + "\n" for k in range(1, 80))
+        self.rules(block("R-000000", "Global rule kept", why="w") + "\n" + dupes, dupes)
+        out = self.start()
+        self.assertLessEqual(len(self.context(out)), 6000)
+        self.assertLessEqual(len(out.get("systemMessage", "")), 8000)
+        self.assertIn("more notice", self.context(out))
+        self.assertIn("R-000000", self.context(out))
 
 
 if __name__ == "__main__":
