@@ -14,6 +14,7 @@ Anything else raises ``ValueError`` before a byte is written.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotations only: typing costs import time in every hook
-    from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+    from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Union
 
 MEMORY_PARTS = (".claude", "project-memory")
 STATE_NAME = ".state"
@@ -59,6 +60,10 @@ class _Unsafe(Exception):
         self.what = what
 
 
+class _Gone(_Unsafe):
+    """.state/ disappeared while locking: writers start again."""
+
+
 # ---------------------------------------------------------------- root and git
 
 def project_root(start: Union[str, Path, None] = None) -> Path:
@@ -81,10 +86,13 @@ def project_root(start: Union[str, Path, None] = None) -> Path:
 
 def run_git(root: Union[str, Path], *args: str, timeout: float = 3.0) -> Optional[str]:
     """Run a read-only git command in root. Returns stdout (undecodable bytes kept as
-    surrogates), or None if git is missing, fails or times out."""
+    surrogates), or None if git is missing, fails or times out. Callers put
+    ``--end-of-options`` or ``--`` before values that come from rules or payloads."""
     if not args or args[0] not in GIT_READ_ONLY or (
             args[0] == "config" and (len(args) < 2 or args[1] not in GIT_CONFIG_READ)):
         raise ValueError("refused: nsit runs only read-only git commands")
+    if any(a.startswith("--output") for a in args):
+        raise ValueError("refused: git --output writes a file")
     import signal
     import subprocess
     cmd = ["git", "--no-optional-locks", "-C", str(root), *args]
@@ -191,14 +199,24 @@ def _state_dir(root: Path, create: bool) -> Optional[Path]:
     return path
 
 
-# state folder -> [fd, depth, exclusive]
-_held = {}  # type: Dict[str, List[Any]]
+# state folder (device, inode) -> [fd, depth, exclusive]; files being updated
+_held = {}  # type: Dict[Any, List[Any]]
+_updating = set()  # type: Set[Any]
+
+
+def _dir_key(sd: Path) -> Any:
+    """The same folder under any spelling (relative, symlinked) gives the same key."""
+    try:
+        st = os.stat(str(sd))
+    except FileNotFoundError:
+        raise _Gone(STATE_NAME, "gone")
+    return (st.st_dev, st.st_ino)
 
 
 @contextmanager
 def _lock(sd: Path, exclusive: bool) -> Iterator[None]:
     """flock on .state/lock, re-entrant within this process."""
-    key = str(sd)
+    key = _dir_key(sd)
     held = _held.get(key)
     if held is not None:
         if exclusive and not held[2]:
@@ -226,9 +244,10 @@ def _acquire(sd: Path, exclusive: bool) -> int:
         try:
             fd = os.open(path, flags, 0o666)
         except FileNotFoundError:
-            raise _Unsafe(STATE_NAME, "gone")
-        except OSError:
-            raise _Unsafe(rel, "a symlink or not a regular file")
+            raise _Gone(STATE_NAME, "gone")
+        except OSError as e:
+            raise _Unsafe(rel, "a symlink or not a regular file" if e.errno == errno.ELOOP
+                          else "not readable and writable")
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise _Unsafe(rel, "a symlink or not a regular file")
@@ -259,21 +278,33 @@ def prepare(root: Union[str, Path], now: Optional[float] = None) -> Optional[str
     root = Path(root)
     now = time.time() if now is None else now
     try:
-        sd = _state_dir(root, create=True)
-        with _lock(sd, exclusive=True):
-            for entry in os.scandir(str(sd)):
-                if not (entry.name.startswith("session-") and entry.name.endswith(".json")):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                if now - st.st_mtime > SESSION_MAX_AGE:
-                    os.unlink(entry.path)
-            st_path = sd / STATE_FILE
-            if os.path.lexists(str(st_path)) and not stat.S_ISREG(os.lstat(str(st_path)).st_mode):
-                raise _Unsafe("/".join((*MEMORY_PARTS, STATE_NAME, STATE_FILE)),
-                              "a symlink or not a regular file")
+        return _retry_gone(lambda: _prepare(root, now))
     except _Unsafe as problem:
         return _notice(problem)
-    return None
+
+
+def _retry_gone(op: Callable[[], Any]) -> Any:
+    for _ in range(3):
+        try:
+            return op()
+        except _Gone:
+            continue
+    raise _Unsafe(STATE_NAME, "deleted while in use")
+
+
+def _prepare(root: Path, now: float) -> None:
+    sd = _state_dir(root, create=True)
+    with _lock(sd, exclusive=True):
+        for entry in os.scandir(str(sd)):
+            if not (entry.name.startswith("session-") and entry.name.endswith(".json")):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if now - st.st_mtime > SESSION_MAX_AGE:
+                os.unlink(entry.path)
+        st_path = sd / STATE_FILE
+        if os.path.lexists(str(st_path)) and not stat.S_ISREG(os.lstat(str(st_path)).st_mode):
+            raise _Unsafe("/".join((*MEMORY_PARTS, STATE_NAME, STATE_FILE)),
+                          "a symlink or not a regular file")
 
 
 # ---------------------------------------------------------------- state files
@@ -291,13 +322,17 @@ def _parse(raw: Optional[bytes]) -> Dict[str, Any]:
     if not raw:
         return {}
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
         if not isinstance(data, dict):
             return {}
         _check_fields(data, "state")
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return data
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not allowed")
 
 
 def read_state(root: Union[str, Path], session: Optional[str] = None) -> Dict[str, Any]:
@@ -320,8 +355,20 @@ def update_state(root: Union[str, Path], fn: Callable[[Dict[str, Any]], Optional
     is unsafe and nothing was written. Raises ValueError for text state may not hold."""
     name = _state_name(session)
     try:
-        sd = _state_dir(Path(root), create=True)
-        with _lock(sd, exclusive=True):
+        return _retry_gone(lambda: _update(Path(root), fn, name))
+    except _Unsafe:
+        return {}
+
+
+def _update(root: Path, fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+            name: str) -> Dict[str, Any]:
+    sd = _state_dir(root, create=True)
+    with _lock(sd, exclusive=True):
+        job = (_dir_key(sd), name)
+        if job in _updating:  # the outer write would overwrite the inner one
+            raise RuntimeError("refused: nested update of the same state file")
+        _updating.add(job)
+        try:
             path = sd / name
             if os.path.lexists(str(path)) and not stat.S_ISREG(os.lstat(str(path)).st_mode):
                 return {}
@@ -334,8 +381,8 @@ def update_state(root: Union[str, Path], fn: Callable[[Dict[str, Any]], Optional
             _check_fields(new, "state")
             _write_atomic(sd, path, json.dumps(new, sort_keys=True, allow_nan=False).encode("utf-8"))
             return new
-    except _Unsafe:
-        return {}
+        finally:
+            _updating.discard(job)
 
 
 def _write_atomic(sd: Path, path: Path, data: bytes) -> None:

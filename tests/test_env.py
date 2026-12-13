@@ -103,18 +103,29 @@ class GitTest(ProjectCase):
 
     def test_no_index_lock_needed_or_created(self) -> None:
         self.init_repo()
-        (self.project / "README.txt").write_text("changed\n", encoding="utf-8")
-        lock = self.project / ".git" / "index.lock"
-        lock.write_bytes(b"")
-        # A held index lock makes any git call that wants it fail, so these succeed only lock-free.
+        readme = self.project / "README.txt"
+        readme.write_text("same", encoding="utf-8")
+        self.git("add", "README.txt")
+        self.git("commit", "-q", "-m", "same")
+        os.utime(str(readme), (1_000_000_000, 1_000_000_000))  # stat-dirty: plain status would refresh the index
+        index = self.project / ".git" / "index"
+        before = os.stat(str(index))
         self.assertIsNotNone(env.run_git(self.project, "status", "--porcelain"))
         self.assertTrue(env.repo_info(self.project).is_repo)
+        env.project_root(self.project)
         env.prepare(self.project)
         env.update_state(self.project, lambda s: {"head_commit": "abc123"})
-        lock.unlink()
-        env.run_git(self.project, "status", "--porcelain")
-        env.repo_info(self.project)
-        self.assertFalse(lock.exists())
+        after = os.stat(str(index))
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertFalse((self.project / ".git" / "index.lock").exists())
+
+    def test_refuses_output_options(self) -> None:
+        self.init_repo()
+        for args in (("log", "--output=out.txt", "-1"), ("diff", "--output", "out.txt"),
+                     ("show", "--output=out.txt")):
+            with self.assertRaises(ValueError):
+                env.run_git(self.project, *args)
+        self.assertFalse((self.project / "out.txt").exists())
 
     def test_refuses_commands_that_change_or_fetch(self) -> None:
         for sub in ("fetch", "pull", "push", "commit", "add", "checkout", "gc"):
@@ -215,8 +226,11 @@ class StateTest(ProjectCase):
     def test_corrupt_state_recovers(self) -> None:
         env.prepare(self.project)
         path = state_dir(self.project) / "state.json"
-        for junk in (b"{not json", b"\xff\xfe\x00", b"[1, 2]", b'{"note": "free text here"}'):
-            with self.subTest(junk=junk):
+        junk_list = (b"{not json", b"\xff\xfe\x00", b"[1, 2]", b'{"note": "free text here"}',
+                     b"[" * 100000, b'{"a": ' * 600 + b"1" + b"}" * 600, b'{"count": NaN}',
+                     b'{"count": Infinity}')
+        for junk in junk_list:
+            with self.subTest(junk=junk[:20]):
                 path.write_bytes(junk)
                 self.assertEqual(env.read_state(self.project), {})
                 self.assertEqual(env.update_state(self.project, lambda s: dict(s, count=1)), {"count": 1})
@@ -282,6 +296,44 @@ class StateTest(ProjectCase):
 
         env.update_state(self.project, outer)
         self.assertEqual(env.read_state(self.project, session="inner"), {"count": 7})
+
+    def test_nested_update_through_another_spelling_does_not_deadlock(self) -> None:
+        link = self.tmp / "link"
+        link.symlink_to(self.project)
+        script = textwrap.dedent("""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            from pathlib import Path
+            from nsit import env
+            def outer(s):
+                env.update_state(Path(sys.argv[3]), lambda t: {"count": 7}, session="inner")
+                return {"count": 1}
+            env.update_state(Path(sys.argv[2]), outer)
+        """)
+        res = subprocess.run([sys.executable, "-I", "-c", script, str(LIB), str(self.project), str(link)],
+                             timeout=20)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(env.read_state(self.project, session="inner"), {"count": 7})
+
+    def test_nested_update_of_the_same_file_is_refused(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        before = (state_dir(self.project) / "state.json").read_bytes()
+
+        def outer(s: dict) -> dict:
+            env.update_state(self.project, lambda t: dict(t, inner_count=5))
+            return {"count": 2}
+
+        with self.assertRaises(RuntimeError):
+            env.update_state(self.project, outer)
+        self.assertEqual((state_dir(self.project) / "state.json").read_bytes(), before)
+        self.assertEqual(env.update_state(self.project, lambda s: dict(s, count=3)), {"count": 3})
+
+    def test_state_folder_deleted_meanwhile_is_recreated(self) -> None:
+        env.prepare(self.project)
+        import shutil
+        shutil.rmtree(str(state_dir(self.project)))
+        self.assertEqual(env.update_state(self.project, lambda s: {"count": 1}), {"count": 1})
+        self.assertTrue((state_dir(self.project) / ".gitignore").is_file())
 
 
 class SymlinkTest(ProjectCase):
