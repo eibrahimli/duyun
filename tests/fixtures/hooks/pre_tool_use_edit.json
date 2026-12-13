@@ -1,0 +1,23 @@
+{
+  "context_window": {
+    "context_window_size": 200000
+  },
+  "cwd": "/tmp/nsit-demo",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "model": "claude-sonnet-5-5",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "tool_input": {
+    "file_path": "/tmp/nsit-demo/api/x.ts",
+    "new_string": "b",
+    "old_string": "a",
+    "replace_all": false
+  },
+  "tool_name": "Edit",
+  "tool_use_id": "toolu_test_0001",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}

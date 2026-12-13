@@ -1,0 +1,31 @@
+{
+  "context_window": {
+    "context_window_size": 200000
+  },
+  "cwd": "/tmp/nsit-demo",
+  "duration_ms": 3,
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "model": "claude-sonnet-5-5",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "tool_input": {
+    "file_path": "/tmp/nsit-demo/api/x.ts"
+  },
+  "tool_name": "Read",
+  "tool_response": {
+    "file": {
+      "content": "export {};\n",
+      "filePath": "/tmp/nsit-demo/api/x.ts",
+      "numLines": 1,
+      "startLine": 1,
+      "totalLines": 1
+    },
+    "type": "text"
+  },
+  "tool_use_id": "toolu_test_0001",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}

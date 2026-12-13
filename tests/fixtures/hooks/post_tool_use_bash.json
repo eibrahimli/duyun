@@ -1,0 +1,29 @@
+{
+  "context_window": {
+    "context_window_size": 200000
+  },
+  "cwd": "/tmp/nsit-demo",
+  "duration_ms": 800,
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "model": "claude-sonnet-5-5",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "tool_input": {
+    "command": "make lint",
+    "description": "Lint"
+  },
+  "tool_name": "Bash",
+  "tool_response": {
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false,
+    "stderr": "",
+    "stdout": "ok\n"
+  },
+  "tool_use_id": "toolu_test_0001",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}
