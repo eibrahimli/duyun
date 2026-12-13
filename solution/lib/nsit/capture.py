@@ -30,6 +30,8 @@ _CUE = re.compile(
     r"|until|for now|because|no[,.!]?\s+use|that'?s wrong|that is wrong)\b", re.I)
 _FENCE = re.compile(r"(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
+_BULLET = re.compile(r"\s{0,3}(?:[-*+]|\d{1,2}[.)])\s+\S.{0,118}\Z")  # a short list item
+_DROPPED = "\x00"
 _EXIT = re.compile(r"Exit code (\d{1,3})\b")
 _PLAIN = re.compile(r"[A-Za-z][A-Za-z0-9_:-]{0,63}\Z")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?\Z")
@@ -41,6 +43,7 @@ _FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "rg", "sort", "u
                       "tee", "wc", "awk", "sed", "cut", "tr", "jq", "column"})
 _PMS = frozenset({"npm", "pnpm", "yarn", "bun"})
 _INFO = frozenset({"--version", "-V", "--help", "-h", "help", "version"})
+_EDITS = frozenset({"Edit", "Write", "NotebookEdit"})
 _WRITES = frozenset({"add", "replace", "end", "adopt", "allow", "keep", "breach"})
 
 
@@ -62,11 +65,14 @@ def _prose(text: str) -> str:
             fence = m.group(1)
             continue
         if line.startswith(("    ", "\t")) or len(line) > MAX_LINE:
-            kept.append("")
+            kept.append(_DROPPED)  # not blank: it still counts toward its paragraph's length
             continue
         kept.append(line)
-    paragraphs = "\n".join(kept).split("\n\n")
-    out = [p for p in paragraphs if len([x for x in p.split("\n") if x.strip()]) <= MAX_PARAGRAPH]
+    out = []
+    for p in "\n".join(kept).split("\n\n"):
+        lines = [x for x in p.split("\n") if x.strip()]
+        if len(lines) <= MAX_PARAGRAPH or all(_BULLET.match(x) for x in lines[1:]):
+            out.append(p.replace(_DROPPED, ""))
     return _INLINE_CODE.sub(" ", "\n\n".join(out))
 
 
@@ -87,7 +93,8 @@ def _candidates(parts: Sequence[globs.Part]) -> List[List[str]]:
     out = []
     for p in parts:
         words = list(p.words)
-        if not words or words[0] in _SKIP or globs._inline_script(words) is not None:
+        if not words or words[0] in _SKIP or words[0] == "eval" or (
+                words[0] in globs.SHELLS and any(w.startswith("-") and "c" in w[1:] for w in words[1:2])):
             continue
         if p.joiner == "|" and words[0] in _FILTERS:
             continue
@@ -118,21 +125,25 @@ def _job(words: Sequence[str]) -> Tuple[str, Optional[str], bool]:
     return ("js" if eff in _PMS else eff), job, info
 
 
-def _keys(words: Sequence[str]) -> Dict[str, str]:
+def _keys(words: Sequence[str]) -> Dict[str, Any]:
+    """What a later command is compared on. No hash covers the other arguments, which may
+    hold a password the secret check can't see: a different command is a different
+    executable or a different number of arguments."""
     family, job, _ = _job(words)
     return {"job_hash": _hash("job", family, job or ""), "exe_hash": _hash("exe", words[0]),
-            "cmd_hash": _hash("cmd", *words), "jobless": job is None}
+            "arg_count": len(words) - 1, "jobless": job is None}
 
 
 def _matches(failed: Dict[str, Any], words: Sequence[str]) -> bool:
     """A different command doing the same job: same subcommand, script or target, or the
     failed executable run another way. Info commands never count."""
-    if "cmd_hash" not in failed or _job(words)[2]:
+    if "job_hash" not in failed or _job(words)[2]:
         return False
     keys = _keys(words)
-    if keys["job_hash"] != failed["job_hash"] or keys["cmd_hash"] == failed["cmd_hash"]:
+    if keys["job_hash"] != failed["job_hash"]:
         return False
-    return not failed["jobless"] or keys["exe_hash"] != failed["exe_hash"]
+    other_exe = keys["exe_hash"] != failed["exe_hash"]
+    return other_exe or (not failed["jobless"] and keys["arg_count"] != failed["arg_count"])
 
 
 def _record(command: str, error: str, cwd: Optional[str],
@@ -262,7 +273,10 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
                 cap["prompt_hash"] = prompt
             if cue:
                 cap["cue"] = True
-        _save(root, session, prompt, change)
+        try:
+            _save(root, session, prompt, change)
+        except Exception:  # noqa: BLE001 - the nudge doesn't depend on state; the backstop does
+            pass
     return {"context": NUDGE} if cue else None
 
 
@@ -285,23 +299,33 @@ def on_failure(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
 
 
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
-    bash = _bash(payload)
     session = _session(payload)
-    if bash is None or session is None:
+    if session is None:
+        return None
+    prompt = _prompt(payload)
+    cap = _current(env.read_state(root, session), prompt)
+    if not (cap.get("cue") or cap.get("fix") or cap.get("failures")):
+        return None
+    agent = _agent(payload)
+    if payload.get("tool_name") in _EDITS:  # a later success is the edit's doing, not another command's
+        if any(isinstance(f, dict) and f.get("agent_hash") == agent for f in cap.get("failures") or []):
+            def edited(c: Dict[str, Any]) -> None:
+                c["failures"] = [f for f in c.get("failures") or [] if f.get("agent_hash") != agent]
+            _save(root, session, prompt, edited)
+        return None
+    bash = _bash(payload)
+    if bash is None:
         return None
     from . import globs
     parts = globs.command_parts(bash[0], bash[1])
     if not parts:
         return None
-    prompt = _prompt(payload)
-    cap = _current(env.read_state(root, session), prompt)
     if any(p.words[:1] == ["nsit"] and len(p.words) > 1 and p.words[1] in _WRITES for p in parts):
         if cap.get("cue") or cap.get("fix"):
             def wrote(c: Dict[str, Any]) -> None:
                 c["cue"] = c["fix"] = False
             _save(root, session, prompt, wrote)
         return None
-    agent = _agent(payload)
     failures = [f for f in cap.get("failures") or [] if isinstance(f, dict) and f.get("agent_hash") == agent]
     if not failures:
         return None

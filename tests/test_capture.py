@@ -116,6 +116,20 @@ class CueTest(CaptureCase):
         self.assertFalse(capture.has_cue("Trace:\n" + "    at never.js:%d\n" * 3))
         self.assertFalse(capture.has_cue("x" * 500 + " always " + "y" * 500))
 
+    def test_unfenced_traceback_is_ignored(self) -> None:
+        frames = "".join('  File "app/mod%d.py", line %d, in run\n    always_retry(x)\n' % (i, i) for i in range(12))
+        text = "Traceback (most recent call last):\n" + frames + "TypeError: don't pass int\n\nWhat is wrong?"
+        self.assertFalse(capture.has_cue(text))
+
+    def test_long_list_of_rules_still_counts(self) -> None:
+        rules = "\n".join("- rule %d: never edit dist/" % i for i in range(12))
+        self.assertTrue(capture.has_cue("Rules for this repo:\n" + rules))
+
+    def test_nudge_survives_a_state_write_failure(self) -> None:
+        with mock.patch.object(env, "update_state", side_effect=env.Unsafe("x", "a symlink")):
+            out = json.loads(self.prompt("From now on use pnpm."))
+        self.assertEqual(out["hookSpecificOutput"]["additionalContext"], capture.NUDGE)
+
     def test_cue_outside_a_paste_still_counts(self) -> None:
         log = "\n".join("line %d" % i for i in range(20))
         self.assertTrue(capture.has_cue("```\n" + log + "\n```\n\nFrom now on, run the linter first."))
@@ -202,6 +216,18 @@ class SignatureTest(CaptureCase):
         state = env.read_state(self.project, SESSION)
         self.assertEqual(len(state["capture"]["failures"]), 2)
 
+    def test_state_holds_no_hash_of_the_whole_command(self) -> None:
+        import hashlib
+        words = ["mysql", "-pS3cretPass", "db"]  # a password the secret check can't see
+        self.bash_fail(" ".join(words))
+        raw = self.session_bytes()
+        self.assertIn(b"failures", raw)
+        for k in range(1, len(words) + 1):
+            for tag in ("cmd", "args", ""):
+                digest = hashlib.sha256("\0".join(([tag] if tag else []) + words[:k]).encode()).hexdigest()
+                self.assertNotIn(digest.encode(), raw)
+        self.assertNotIn(b"cmd_hash", raw)
+
 
 # ---------------------------------------------------------------- confirmed fixes
 
@@ -220,6 +246,7 @@ NOT_FIXES = [
     ("npm test", "pnpm test --help"),
     ("npm test", "cargo test"),
     ("pytest -x", "pytest -q"),
+    ("make build A=1", "make build A=2"),  # same shape: can't tell it from a rerun without keeping arguments
 ]
 
 
@@ -245,6 +272,22 @@ class FixTest(CaptureCase):
         sd = self.project / ".claude" / "project-memory" / ".state"
         for f in sd.glob("session-*.json") if sd.exists() else ():
             f.unlink()
+
+    def test_success_after_an_edit_is_not_a_fix(self) -> None:
+        for tool, fixture_name in (("Edit", "post_tool_use_edit.json"), ("Write", "post_tool_use_write.json"),
+                                   ("NotebookEdit", "post_tool_use_notebook_edit.json")):
+            with self.subTest(tool=tool):
+                self.setUp_session()
+                self.bash_fail("npm test")
+                self.event("PostToolUse", fixture_name, prompt_id=PROMPT_A)
+                self.ok("npm test -- -t login")
+                self.assertEqual(self.stop(), "")
+
+    def test_edit_by_another_agent_keeps_the_failure(self) -> None:
+        self.bash_fail("npm test")
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_A, agent_id="a0000000000000001")
+        self.ok("pnpm test")
+        self.assertIn("advisory lesson", self.stop_reason())
 
     def test_not_a_fix(self) -> None:
         for failed, passed in NOT_FIXES:
