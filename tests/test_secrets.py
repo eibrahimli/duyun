@@ -406,16 +406,45 @@ class ReviewFindingsTest(SecretCase):
         self.write_env(".venv/.env", b"C_TOKEN=valuethree\n")
         self.assertClean("valueone valuetwo valuethree")
 
+    def test_second_review_false_positives(self) -> None:
+        for text in (
+            "password = bytes(memoryview(pw))", 'password = getpass.getpass("Password (%s): " % user)',
+            'token = base64.b64encode(f"{u}:{p}".encode())', "password = hashlib.sha256(\n  raw).hexdigest()",
+            'secret = os.environ.get(\n    "SECRET")', "user, password = HTTPPasswordMgr.find_user_password(self, realm,",
+            "## Password Rotation", "See the Password Policy page", "the Passphrase Generator",
+            "Enter your Password Below", "Password Hashing Algorithms",
+            "%admin ALL=(ALL) NOPASSWD: ALL", "deploy ALL=(ALL) NOPASSWD:ALL",
+            "compiled on x86_64-apple-darwin17.0.0", "dk/i18n/charmaps/HP-ROMAN8",
+        ):
+            with self.subTest(text=text):
+                self.assertClean(text)
+
+    def test_second_review_false_negatives(self) -> None:
+        for text, value in (
+            ("password: " + "Hunter_2.0", "Hunter_2.0"), ("password = " + "Winter_2024.prod", "Winter_2024.prod"),
+            ("password: " + "my_pass.2024", "my_pass.2024"), ("token: " + "abc_def.123456", "abc_def.123456"),
+            ("Password: <code>" + "hunter2" + "</code>", "hunter2"),
+        ):
+            with self.subTest(text=text):
+                self.assertSecret(text, value)
+
+    def test_pem_header_in_env_is_not_compared(self) -> None:
+        self.write_env(".env", b'CERT="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"\n')
+        self.assertClean("a -----BEGIN CERTIFICATE----- header")
+
     def test_large_inputs_are_fast(self) -> None:
         self.write_env(".env", "".join("K%d_TOKEN=value%dzz\n" % (i, i) for i in range(1000)).encode())
         cases = (
             "a." * 100000, "a-" * 100000, "".join("password: Hx%d!\n" % i for i in range(60000)),
             " ".join(rand(B62, 40) for _ in range(20000)),
+            "password ${ " * 20000, "password $( " * 20000, "token: {{ " * 20000, "password: < " * 20000,
+            "password = f( " * 20000,
         )
         for text in cases:
             start = time.monotonic()
-            secrets.check([text], self.project)
+            verdict = secrets.check([text], self.project)
             self.assertLess(time.monotonic() - start, 3.0, text[:20])
+            self.assertNotEqual(verdict.status, "failed", text[:20])
 
 
 if __name__ == "__main__":

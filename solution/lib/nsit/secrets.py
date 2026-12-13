@@ -59,9 +59,9 @@ BEARER = re.compile(r"\b[Bb]earer +(?P<val>[A-Za-z0-9._~+/-]{20,})")
 KEYWORD = re.compile(
     r"(?P<kw>pass(?:word|wd|code|phrase)|pwd|pin|secret|token|api[ _-]?key|credentials?)"
     r"(?![A-Za-z0-9_])[\"'`]?"
-    r"(?:(?P<sep>[ \t]*(?::=|=>|=|:)[ \t]*)|[ \t]+(?:(?:is|was)[ \t]+)?)"
-    r"(?P<val>\$\{\{[^}\n]*\}\}|\$\{[^}\n]*\}|\{\{[^}\n]*\}\}|<[^<>\n]*>|\$\([^)\n]*\)"
-    r"|\{[\w.]*\}(?!\w)|\S+)",
+    r"(?:(?P<sep>[ \t]*(?::=|=>|=|:)[ \t]*)|[ \t]+(?:(?P<verb>is|was)[ \t]+)?)"
+    r"(?P<val>\$\{\{[^}\n]{0,200}\}\}|\$\{[^}\n]{0,200}\}|\{\{[^}\n]{0,200}\}\}|\$\([^)\n]{0,200}\)"
+    r"|<[^<>\n]{0,200}>(?=[\s.,;:!?)\]}\"'`]|$)|\{[\w.]*\}(?!\w)|\S+)",
     re.I)
 KEYWORD_NAMES = {
     "password": "password", "passwd": "password", "pwd": "password", "passcode": "passcode",
@@ -90,11 +90,12 @@ PLACEHOLDER = re.compile(
     r"|process\.env\.\w+|os\.environ\[.*\]|os\.environ\.get\(.*\)|(?:os\.)?getenv\(.*\)"
     r"|ENV\[.*\]|env\(.*\)|(?:secrets|vars)\.[A-Z_][A-Z0-9_]*",
     re.S)
-# Code, not a value, when unquoted: a call or subscript with its closing bracket (token =
-# next(g), password = auth[2], token = req.headers.authorization?.split(' ')[1]), an
-# attribute of self/this, or a dotted name with an underscore (config.api_token).
-CALL = re.compile(r"[A-Za-z_][\w.?]*(?:\([^()\n]*\)|\[[^\[\]\n]*\])")
-DOTTED = re.compile(r"(?:self|this|cls)(?:\??\.\w+)+|(?=[\w.]*_)\w+(?:\.\w+)+")
+# Code, not a value, when unquoted: a call or subscript (token = next(g), password =
+# auth[2], password = hashlib.sha256( at the end of a line), an attribute of self/this,
+# or a lowercase dotted name with an underscore (config.api_token).
+CALL = re.compile(r"(?P<name>[A-Za-z_][\w.?]*)[(\[]")
+CODE_WINDOW = 300
+DOTTED = re.compile(r"(?:self|this|cls)(?:\??\.\w+)+|(?=[\w.]*_)[a-z_]\w*(?:\.[A-Za-z_]\w*)+")
 NAME_PARTS = re.compile(r"[_.]+|(?<=[a-z0-9])(?=[A-Z])")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_.]*")
@@ -106,7 +107,7 @@ _QUOTES = "\"'`"
 TOKEN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/_-])")
 HEX = re.compile(r"[0-9a-fA-F]+")
 UUID = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![0-9A-Za-z])")
-WORD_PART = re.compile(r"[A-Z]?[a-z]{3,}|[A-Z]{3,}")
+WORD_PART = re.compile(r"[A-Z]?[a-z]{3,}[0-9]*|[A-Z]{3,}[0-9]*")
 TOKEN_PART = re.compile(r"[^/_+-]+")
 LETTER_RUN = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 DIGIT_RUN = re.compile(r"[0-9]+")
@@ -213,6 +214,11 @@ def _keyword_hits(text: str) -> Iterable[Tuple[int, int, str]]:
             prev = text[start - 1]
             camel = (prev.islower() or prev.isdigit()) and word[0].isupper()
             caps = prev.isupper() and word.isupper() and kw.startswith("pass")
+            if caps:
+                j = start
+                while j and text[j - 1].isalnum():
+                    j -= 1
+                caps = text[j:start] != "NO"  # sudoers NOPASSWD
             if not camel and not caps:
                 continue
         name = "API key" if kw.startswith("api") else KEYWORD_NAMES[kw]
@@ -231,7 +237,8 @@ def _keyword_hits(text: str) -> Iterable[Tuple[int, int, str]]:
         elif not m.group("sep"):
             if name not in CHOSEN and quote in ("", "`") and _is_identifier(value):
                 continue  # code: "the token refreshToken", "the secret `stripeKey`"
-            capital = name in CHOSEN and value[0].isupper()
+            # "the password is Hunter", but not a heading: "Password Rotation"
+            capital = name in CHOSEN and bool(m.group("verb")) and value[0].isupper()
             if not (quote or capital or _odd(value)):
                 continue
         offset = m.start("val") + raw.find(value)
@@ -239,9 +246,15 @@ def _keyword_hits(text: str) -> Iterable[Tuple[int, int, str]]:
 
 
 def _is_code(text: str, start: int, raw: str) -> bool:
-    end = text.find("\n", start)
-    rest = text[start:end if end >= 0 else len(text)].lstrip("(")
-    return bool(CALL.match(rest)) or bool(DOTTED.fullmatch(raw.rstrip(_PUNCT)))
+    """A call is code if its name is dotted, its bracket closes later on the line, or the
+    line ends after it: "env(hunter2" is not code."""
+    window = text[start:start + CODE_WINDOW].split("\n", 1)[0].lstrip("(")
+    m = CALL.match(window)
+    if m:
+        after = window[m.end():]
+        if "." in m.group("name") or not after.strip() or ")" in after or "]" in after:
+            return True
+    return bool(DOTTED.fullmatch(raw.rstrip(_PUNCT)))
 
 
 def _unwrap(raw: str) -> Tuple[Optional[str], str]:
@@ -403,7 +416,10 @@ def _env_value(raw: str) -> str:
     raw = raw.strip()
     if raw[:1] in ("\"", "'"):
         end = raw.find(raw[0], 1)
-        return raw[1:end] if end > 0 else raw[1:].strip()  # no closing quote: a multi-line value
+        if end > 0:
+            return raw[1:end]
+        first = raw[1:].strip()  # no closing quote: the first line of a multi-line value
+        return "" if first.startswith("-----") else first  # a PEM header is no secret
     return re.split(r"\s+#", raw, 1)[0].strip()
 
 
