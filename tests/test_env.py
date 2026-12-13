@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import unittest
 from pathlib import Path
 
 from support import LIB, ProjectCase
@@ -498,3 +499,139 @@ class SymlinkTest(ProjectCase):
         fifo = self.project / "fifo"
         os.mkfifo(str(fifo))
         self.assertIsNone(env.read_nofollow(fifo))
+
+
+class SizeLimitTest(ProjectCase):
+    """State files over MAX_READ are never overwritten, and never written."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._limit = env.MAX_READ
+        env.MAX_READ = 1000
+
+    def tearDown(self) -> None:
+        env.MAX_READ = self._limit
+        super().tearDown()
+
+    def test_oversized_state_file_is_kept(self) -> None:
+        for session in (None, "s1"):
+            with self.subTest(session=session):
+                env.prepare(self.project)
+                name = "state.json" if session is None else "session-s1.json"
+                path = state_dir(self.project) / name
+                big = b'{"count": 1, "pad": [' + b"0, " * 600 + b"0]}"
+                path.write_bytes(big)
+                with self.assertRaises(env.Unsafe) as cm:
+                    env.update_state(self.project, lambda s: {"count": 2}, session=session)
+                self.assertIn(name, cm.exception.notice)
+                self.assertIn("limit", cm.exception.notice)
+                self.assertEqual(path.read_bytes(), big)
+                self.assertEqual(env.read_state(self.project, session=session), {})
+                self.assertEqual(path.read_bytes(), big)
+
+    def test_prepare_reports_oversized_state(self) -> None:
+        env.prepare(self.project)
+        path = state_dir(self.project) / "state.json"
+        path.write_bytes(b"x" * 1001)
+        self.assertIn("state.json", env.prepare(self.project) or "")
+        self.assertEqual(path.read_bytes(), b"x" * 1001)
+
+    def test_state_at_the_limit_is_read(self) -> None:
+        env.prepare(self.project)
+        data = b'{"count": 1}' + b" " * (1000 - 12)
+        (state_dir(self.project) / "state.json").write_bytes(data)
+        self.assertEqual(env.read_state(self.project), {"count": 1})
+
+    def test_write_over_the_limit_is_refused(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        path = state_dir(self.project) / "state.json"
+        before = path.read_bytes()
+        with self.assertRaises(ValueError):
+            env.update_state(self.project, lambda s: {"pad": [0] * 600})
+        self.assertEqual(path.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            env.update_state(self.project, lambda s: {"pad": [0] * 600}, session="new")
+        self.assertFalse((state_dir(self.project) / "session-new.json").exists())
+        self.assertEqual([p.name for p in state_dir(self.project).iterdir() if p.name.startswith("nsit-tmp-")], [])
+
+
+@unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
+class PermissionTest(ProjectCase):
+    """Permission errors anywhere on the state path become env.Unsafe: prepare gives a
+    notice, read_state gives {}, update_state raises Unsafe and writes nothing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._modes = []
+
+    def tearDown(self) -> None:
+        for path, mode in reversed(self._modes):
+            os.chmod(str(path), mode)
+        super().tearDown()
+
+    def chmod(self, path: Path, mode: int) -> None:
+        self._modes.append((path, os.stat(str(path)).st_mode & 0o7777))
+        os.chmod(str(path), mode)
+
+    def assert_all_refused(self, session: str | None = None) -> None:
+        notice = env.prepare(self.project)
+        self.assertIsNotNone(notice)
+        self.assertTrue(notice.startswith("nsit: project memory is off"))
+        self.assertEqual(env.read_state(self.project, session=session), {})
+        with self.assertRaises(env.Unsafe) as cm:
+            env.update_state(self.project, lambda s: {"count": 2}, session=session)
+        self.assertTrue(cm.exception.notice.startswith("nsit: project memory is off"))
+
+    def test_state_folder_not_writable(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        sd = state_dir(self.project)
+        before = (sd / "state.json").read_bytes()
+        self.chmod(sd, 0o500)
+        with self.assertRaises(env.Unsafe):
+            env.update_state(self.project, lambda s: {"count": 2})
+        with self.assertRaises(env.Unsafe):
+            env.update_state(self.project, lambda s: {"count": 2}, session="s1")
+        self.assertEqual((sd / "state.json").read_bytes(), before)
+        self.assertEqual([p.name for p in sd.iterdir() if p.name.startswith("nsit-tmp-")], [])
+
+    def test_old_session_file_that_cannot_be_purged(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1}, session="old")
+        sd = state_dir(self.project)
+        os.utime(str(sd / "session-old.json"), (1_000_000, 1_000_000))
+        self.chmod(sd, 0o500)
+        notice = env.prepare(self.project, now=2_000_000_000.0)
+        self.assertIn(".state", notice or "")
+
+    def test_memory_folder_not_writable(self) -> None:
+        mem = self.project / ".claude" / "project-memory"
+        mem.mkdir(parents=True)
+        self.chmod(mem, 0o500)
+        self.assert_all_refused()
+        self.assertFalse((mem / ".state").exists())
+
+    def test_claude_folder_not_searchable(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        self.chmod(self.project / ".claude", 0o000)
+        self.assert_all_refused()
+        self.assert_all_refused(session="s1")
+
+    def test_state_folder_not_searchable(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        self.chmod(state_dir(self.project), 0o000)
+        self.assert_all_refused()
+
+    def test_lock_not_writable(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 1})
+        self.chmod(state_dir(self.project) / "lock", 0o400)
+        self.assert_all_refused()
+
+    def test_state_file_not_readable(self) -> None:
+        env.update_state(self.project, lambda s: {"count": 5})
+        path = state_dir(self.project) / "state.json"
+        self.chmod(path, 0o000)
+        with self.assertRaises(env.Unsafe) as cm:
+            env.update_state(self.project, lambda s: {"count": 1})
+        self.assertIn("state.json", cm.exception.notice)
+        self.assertEqual(env.read_state(self.project), {})
+        os.chmod(str(path), 0o644)
+        self.assertEqual(json.loads(path.read_bytes()), {"count": 5})

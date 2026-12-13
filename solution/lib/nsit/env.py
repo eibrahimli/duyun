@@ -68,9 +68,12 @@ class Unsafe(Exception):
 
     @property
     def notice(self) -> str:
-        kind = "folder" if self.what.endswith("folder") else "file"
-        return ("nsit: project memory is off because `%s` is %s. nsit reads and writes nothing "
-                "there until it is a real %s inside the project." % (self.rel, self.what, kind))
+        if self.what.startswith("larger than"):
+            fix = "Move it away to start with empty state."
+        else:
+            fix = "nsit reads and writes nothing there until it is a real %s inside the project " \
+                  "that you can read and write." % ("folder" if self.what.endswith("folder") else "file")
+        return "nsit: project memory is off because `%s` is %s. %s" % (self.rel, self.what, fix)
 
 
 class _Gone(Unsafe):
@@ -164,9 +167,10 @@ def repo_info(root: Union[str, Path]) -> RepoInfo:
 
 # ---------------------------------------------------------------- no-follow reads
 
-def read_nofollow(path: Union[str, Path], limit: int = MAX_READ) -> Optional[bytes]:
+def read_nofollow(path: Union[str, Path], limit: Optional[int] = None) -> Optional[bytes]:
     """Read a regular file without following a symlink. None if it is missing, a
-    symlink, not a regular file, unreadable or larger than limit."""
+    symlink, not a regular file, unreadable or larger than limit (default MAX_READ)."""
+    limit = MAX_READ if limit is None else limit
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(str(path), flags)
@@ -306,18 +310,43 @@ def prepare(root: Union[str, Path], now: Optional[float] = None) -> Optional[str
     root = Path(root)
     now = time.time() if now is None else now
     try:
-        return _retry_gone(lambda: _prepare(root, now))
+        return _guarded(root, lambda: _prepare(root, now))
     except Unsafe as problem:
         return problem.notice
 
 
-def _retry_gone(op: Callable[[], Any]) -> Any:
+_DENIED = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def _guarded(root: Path, op: Callable[[], Any]) -> Any:
+    """Run a state operation: retry if .state/ vanished meanwhile, and turn a
+    permission error anywhere on the way into Unsafe naming the path."""
     for _ in range(3):
         try:
             return op()
         except _Gone:
             continue
+        except OSError as e:
+            if e.errno not in _DENIED:
+                raise
+            raise _denied(root, e.filename)
     raise Unsafe(STATE_NAME, "deleted while in use")
+
+
+def _denied(root: Path, filename: Any) -> Unsafe:
+    path = os.path.abspath(str(filename)) if filename else ""
+    while path and not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)  # a file that couldn't be created: blame its folder
+    base = os.path.abspath(str(root))
+    rel = os.path.relpath(path, base) if path.startswith(base + os.sep) else ""
+    if not rel or rel.startswith(".."):
+        rel = "/".join((*MEMORY_PARTS, STATE_NAME))
+    rel = rel.replace(os.sep, "/")
+    try:
+        is_dir = stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        is_dir = True
+    return Unsafe(rel, "not a readable and writable folder" if is_dir else "not readable and writable")
 
 
 def _prepare(root: Path, now: float) -> None:
@@ -329,10 +358,7 @@ def _prepare(root: Path, now: float) -> None:
             st = entry.stat(follow_symlinks=False)
             if now - st.st_mtime > SESSION_MAX_AGE:
                 os.unlink(entry.path)
-        st_path = sd / STATE_FILE
-        if os.path.lexists(str(st_path)) and not stat.S_ISREG(os.lstat(str(st_path)).st_mode):
-            raise Unsafe("/".join((*MEMORY_PARTS, STATE_NAME, STATE_FILE)),
-                          "a symlink or not a regular file")
+        _read_state_file(sd, STATE_FILE)
 
 
 # ---------------------------------------------------------------- state files
@@ -343,6 +369,33 @@ def _state_name(session: Optional[str]) -> str:
     if not isinstance(session, str) or not _SESSION_ID.match(session):
         raise ValueError("refused: invalid session ID")
     return "session-%s.json" % session
+
+
+def _read_state_file(sd: Path, name: str) -> Optional[bytes]:
+    """The file's bytes, or None if it doesn't exist. Raises Unsafe if it is a symlink,
+    not a regular file, over MAX_READ (never reset: it may be someone's data) or
+    unreadable."""
+    path = sd / name
+    rel = "/".join((*MEMORY_PARTS, STATE_NAME, name))
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise Unsafe(rel, "a symlink or not a regular file")
+    if st.st_size > MAX_READ:
+        raise Unsafe(rel, "larger than the %d-byte limit" % MAX_READ)
+    raw = read_nofollow(path)
+    if raw is None:  # changed since the lstat, or unreadable: look again
+        try:
+            st = os.lstat(str(path))
+        except FileNotFoundError:
+            return None
+        if stat.S_ISREG(st.st_mode) and st.st_size > MAX_READ:
+            raise Unsafe(rel, "larger than the %d-byte limit" % MAX_READ)
+        raise Unsafe(rel, "not readable and writable" if stat.S_ISREG(st.st_mode)
+                     else "a symlink or not a regular file")
+    return raw
 
 
 def _parse(raw: Optional[bytes]) -> Dict[str, Any]:
@@ -367,13 +420,17 @@ def read_state(root: Union[str, Path], session: Optional[str] = None) -> Dict[st
     """state.json, or this session's file. {} if missing, corrupt or unsafe."""
     name = _state_name(session)
     try:
-        sd = _state_dir(Path(root), create=False)
-        if sd is None:
-            return {}
-        with _lock(sd, exclusive=False):
-            return _parse(read_nofollow(sd / name))
+        return _guarded(Path(root), lambda: _read(Path(root), name))
     except Unsafe:
         return {}
+
+
+def _read(root: Path, name: str) -> Dict[str, Any]:
+    sd = _state_dir(root, create=False)
+    if sd is None:
+        return {}
+    with _lock(sd, exclusive=False):
+        return _parse(_read_state_file(sd, name))
 
 
 def update_state(root: Union[str, Path], fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
@@ -383,7 +440,7 @@ def update_state(root: Union[str, Path], fn: Callable[[Dict[str, Any]], Optional
     path is a symlink or unreadable, ValueError for text state may not hold; either
     way nothing is written."""
     name = _state_name(session)
-    return _retry_gone(lambda: _update(Path(root), fn, name))
+    return _guarded(Path(root), lambda: _update(Path(root), fn, name))
 
 
 def _update(root: Path, fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
@@ -396,23 +453,17 @@ def _update(root: Path, fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
         _updating.add(job)
         try:
             path = sd / name
-            rel = "/".join((*MEMORY_PARTS, STATE_NAME, name))
-            raw = read_nofollow(path)
-            if raw is None and os.path.lexists(str(path)):
-                st = os.lstat(str(path))
-                if not stat.S_ISREG(st.st_mode):
-                    raise Unsafe(rel, "a symlink or not a regular file")
-                if st.st_size <= MAX_READ:
-                    raise Unsafe(rel, "not readable")
-                raw = b""  # too large to be ours: corrupt, so reset
-            current = _parse(raw)
+            current = _parse(_read_state_file(sd, name))
             new = fn(current)
             if new is None:
                 new = current
             if not isinstance(new, dict):
                 raise ValueError("refused: state must be an object")
             _check_fields(new, "state")
-            _write_atomic(sd, path, json.dumps(new, sort_keys=True, allow_nan=False).encode("utf-8"))
+            data = json.dumps(new, sort_keys=True, allow_nan=False).encode("utf-8")
+            if len(data) > MAX_READ:
+                raise ValueError("refused: state would be larger than the %d-byte limit" % MAX_READ)
+            _write_atomic(sd, path, data)
             return new
         finally:
             _updating.discard(job)
