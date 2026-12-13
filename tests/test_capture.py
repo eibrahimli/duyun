@@ -94,6 +94,62 @@ class CueTest(CaptureCase):
         "Stop the dev server.",
     ]
 
+    STRONG = [
+        "From now on use pnpm, npm breaks the lockfile.",
+        "Always run make lint before you commit.",
+        "Never edit the generated files in dist/.",
+        "Don't touch the migrations folder.",
+        "Don’t use moment.js here.",
+        "do not add new dependencies",
+        "Stop adding console.log calls.",
+        "Use httpx instead of requests.",
+        "We decided to keep the API versioned under /v2.",
+        "We agreed on tabs for the Makefile.",
+        "For now, skip the flaky e2e suite.",
+        "No, use the staging database.",
+        "That's wrong, the config lives in config/app.toml.",
+        "Please don't push to main.",
+        "You should always run make lint.",
+        "We never deploy on Fridays.",
+        "OK, and never commit .env files.",
+    ]
+    WEAK_ONLY = [
+        "Keep the feature flag on until the redesign is merged.",
+        "Use UTC in logs because the servers span time zones.",
+        "Fix the import because CI is red.",
+        "Wait until the server starts.",
+        "Why does the build always fail?",
+        "Should we use pnpm from now on?",
+        "The job never finishes on CI.",
+    ]
+    IDIOMS = [
+        "Never mind, let's look at the parser.",
+        "Don't worry about the tests.",
+        "I don't know why it fails.",
+        "I don't think that matters.",
+        "I don't understand this error.",
+        "I don't care which name you pick.",
+        "Do not worry about formatting.",
+    ]
+
+    def test_strong_cues_arm_the_backstop(self) -> None:
+        for text in self.STRONG:
+            with self.subTest(text=text):
+                self.assertTrue(capture.has_cue(text))
+                self.assertTrue(capture.strong_cue(text))
+
+    def test_weak_cues_only_nudge(self) -> None:
+        for text in self.WEAK_ONLY:
+            with self.subTest(text=text):
+                self.assertTrue(capture.has_cue(text))
+                self.assertFalse(capture.strong_cue(text))
+
+    def test_idioms_are_not_cues(self) -> None:
+        for text in self.IDIOMS:
+            with self.subTest(text=text):
+                self.assertFalse(capture.has_cue(text))
+                self.assertFalse(capture.strong_cue(text))
+
     def test_cue_phrases_are_found(self) -> None:
         for text in self.CUES:
             with self.subTest(text=text):
@@ -173,12 +229,22 @@ class SignatureTest(CaptureCase):
 
     def test_cd_and_output_filters_are_skipped(self) -> None:
         self.assertEqual(self.sig("cd frontend && npm test"), ("npm", 1, "test"))
-        self.assertEqual(self.sig("npm test 2>&1 | tail -20"), ("npm", 1, "test"))
+        self.assertEqual(self.sig("npm test 2>&1"), ("npm", 1, "test"))
 
     def test_unclear_commands_give_no_signature(self) -> None:
         self.assertIsNone(self.sig("npm install && npm test"))
         self.assertIsNone(self.sig("echo 'unclosed"))
         self.assertIsNone(self.sig("npm test", "Interrupted"))
+        for command in ("npm test | tail -20", "npm test || true", "npm test; echo done", "npm test &",
+                        "! npm test", "if true; then npm test; fi"):  # the status may not be npm test's
+            with self.subTest(command=command):
+                self.assertIsNone(self.sig(command))
+
+    def test_first_argument_only_when_it_looks_like_a_subcommand(self) -> None:
+        self.assertEqual(self.sig("login Summer2024"), ("login", 1, None))  # passes the secret check
+        self.assertEqual(self.sig("login hunter2"), ("login", 1, None))
+        self.assertEqual(self.sig("npm run test:unit"), ("npm", 1, "run"))
+        self.assertEqual(self.sig("make build-all"), ("make", 1, "build-all"))
 
     def test_curl_with_credentials_leaves_only_curl(self) -> None:
         url = "https://deploy:" + fake_secret() + "@api.example.invalid/v1/items"
@@ -228,6 +294,12 @@ class SignatureTest(CaptureCase):
                 self.assertNotIn(digest.encode(), raw)
         self.assertNotIn(b"cmd_hash", raw)
 
+    def test_unclear_argument_is_never_hashed(self) -> None:
+        self.bash_fail("login Summer2024")
+        failure = env.read_state(self.project, SESSION)["capture"]["failures"][0]
+        self.assertEqual(failure["sig"], capture._hash("sig", "login", "1", ""))
+        self.assertNotIn("job_hash", failure)  # an unclear first argument: never a fix
+
 
 # ---------------------------------------------------------------- confirmed fixes
 
@@ -236,8 +308,8 @@ FIXES = [
     ("npm test", "pnpm run test"),
     ("make build", "make build ENV=dev"),
     ("pytest", "python -m pytest"),
-    ("pytest tests/", "python3 -m pytest tests/"),
-    ("npm run lint", "cd web && yarn lint"),
+    ("cd web && npm run lint", "cd web && yarn lint"),
+    ("npm test", "cd . && pnpm test 2>&1"),
 ]
 NOT_FIXES = [
     ("npm test", "npm --version"),
@@ -247,6 +319,21 @@ NOT_FIXES = [
     ("npm test", "cargo test"),
     ("pytest -x", "pytest -q"),
     ("make build A=1", "make build A=2"),  # same shape: can't tell it from a rerun without keeping arguments
+    ("npm test", "npm test -- -t login"),   # a narrower run
+    ("cargo test", "cargo test auth"),
+    ("npm test", "pnpm test auth"),
+    ("git push", "git push --force"),       # flag-only
+    ("git commit -m x", "git commit -m x --no-verify"),
+    ("npm install", "npm install --legacy-peer-deps"),
+    ("cd a && npm test", "cd b && pnpm test"),  # another folder
+    ("npm test", "pnpm test || echo failed"),   # success the shell doesn't prove
+    ("npm test", "if true; then pnpm test; fi"),
+    ("npm test", "pnpm test | tail -5"),
+    ("npm test", "pnpm test &"),
+    ("npm test", "! pnpm test"),
+    ("npm test | tail -5", "pnpm test"),
+    ("pytest tests/", "python3 -m pytest tests/"),  # an unclear argument is never compared
+    ("login Summer2024", "login2 Summer2024"),
 ]
 
 
@@ -369,6 +456,44 @@ class StopTest(CaptureCase):
         self.ok("nsit add <<'EOF'\ntitle: Use pnpm test\nenforce: advisory\nEOF")
         self.assertEqual(self.stop(), "")
 
+    def test_weak_cue_does_not_arm_the_backstop(self) -> None:
+        self.assertIn("additionalContext", self.prompt("Fix the import because CI is red."))
+        self.assertEqual(self.stop(), "")
+
+    def test_refused_write_does_not_count(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("nsit add <<'EOF' || true\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.assertIn("rule", self.stop_reason())
+
+    def test_ampersand_or_bang_in_the_rule_text_still_counts(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("nsit add <<'EOF'\ntitle: Use pnpm & pnpm-lock.yaml\nwhy: npm breaks it ! (twice)\nkeyword: install\nEOF")
+        self.assertEqual(self.stop(), "")
+
+    def test_replace_by_id_counts_as_a_write(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("nsit replace R-abc123 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.assertEqual(self.stop(), "")
+
+    def test_replace_of_an_instruction_line_counts_once_the_edit_is_made(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.ok("nsit replace CLAUDE.md:3 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF")
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_A,
+                   tool_input={"file_path": str(self.project / "src" / "app.ts"), "old_string": "a", "new_string": "b"})
+        self.assertIn("rule", self.stop_reason())
+
+        self.prompt("From now on use pnpm.", prompt_id=PROMPT_B)
+        self.ok("nsit replace CLAUDE.md:3 <<'EOF'\ntitle: Use pnpm\nkeyword: install\nEOF", prompt_id=PROMPT_B)
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_B,
+                   tool_input={"file_path": str(self.project / "CLAUDE.md"), "old_string": "a", "new_string": "b"})
+        self.assertEqual(self.stop(prompt_id=PROMPT_B), "")
+
+    def test_instruction_edit_without_a_proposal_does_not_count(self) -> None:
+        self.prompt("From now on use pnpm.")
+        self.event("PostToolUse", "post_tool_use_edit.json", prompt_id=PROMPT_A,
+                   tool_input={"file_path": str(self.project / "CLAUDE.md"), "old_string": "a", "new_string": "b"})
+        self.assertIn("rule", self.stop_reason())
+
     def test_new_prompt_starts_clean(self) -> None:
         self.prompt("From now on use pnpm.", prompt_id=PROMPT_A)
         self.prompt("Add a login page.", prompt_id=PROMPT_B)
@@ -413,6 +538,12 @@ class SkillTest(CaptureCase):
     def test_body_covers_the_flow(self) -> None:
         _, body = self.frontmatter()
         for needed in ("nsit similar", "nsit add", "--distinct", "nsit replace", "key: value", "JSON",
-                       "enforce: advisory", "forbid_command", "until:", ".env"):
+                       "enforce: advisory", "forbid_command", "until:", ".env", "other arguments"):
             with self.subTest(needed=needed):
                 self.assertIn(needed, body)
+
+    def test_skill_never_sends_claude_into_env_files(self) -> None:
+        _, body = self.frontmatter()
+        self.assertNotIn("sed ", body)
+        self.assertNotIn("cut ", body)
+        self.assertIn("ask the user", body)
