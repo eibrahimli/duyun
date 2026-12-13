@@ -99,7 +99,7 @@ def _private(root: Path, rel: str, listed: bool) -> bool:
         real_rel = real.relative_to(root).as_posix()
     except ValueError:
         return True
-    if not (is_instruction(real_rel) or real_rel.endswith(".md")):
+    if real_rel.startswith(store.MEMORY_REL + "/") or not (is_instruction(real_rel) or real_rel.endswith(".md")):
         return True
     home = os.environ.get("HOME")
     if home:
@@ -276,9 +276,8 @@ def _tokens(text: str) -> List[str]:
     words; flags, paths, globs and numbers kept exactly (bar trailing punctuation)."""
     out = []
     for raw in _WORD.findall(text.replace("`", " ")):
-        tok = raw.rstrip(_SENTENCE_END)
-        if _is_value(tok.strip("\"'()[]{}")):
-            tok = tok.strip("\"'()[]{}")
+        if _is_value(raw.rstrip(_SENTENCE_END).strip("\"'()[]{}")):
+            tok = raw.rstrip(".,;:!").strip("\"'()[]{}")  # `?` is a glob character here
         else:
             tok = raw.strip(_PUNCT).casefold()
         if tok:
@@ -324,13 +323,33 @@ def _score(a: str, b: str) -> float:
 def _prefix(pattern: str) -> List[str]:
     out = []
     for seg in pattern.strip("/").split("/"):
-        if not seg or seg == "." or any(c in seg for c in "*?[{"):
+        if not seg or seg == "." or any(c in seg for c in "*?[{}"):
             break
         out.append(seg.casefold() if globs.FOLD_CASE else seg)
     return out
 
 
+_BRACE = re.compile(r"\{([^{}]*)\}")
+MAX_ALTERNATIVES = 64
+
+
+def _expand(pattern: str) -> List[str]:
+    """pattern with each {a,b} group spelled out (innermost first), up to a limit;
+    past it, the group is left as is and so ends the fixed prefix."""
+    out, todo = [], [pattern]
+    while todo:
+        p = todo.pop()
+        m = _BRACE.search(p)
+        if m is None or len(out) + len(todo) >= MAX_ALTERNATIVES:
+            out.append(p)
+            continue
+        todo.extend(p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(","))
+    return out
+
+
 def _paths_overlap(a: Sequence[str], b: Sequence[str]) -> bool:
+    a = [x for p in a for x in _expand(p)]
+    b = [x for p in b for x in _expand(p)]
     for p in a:
         for q in b:
             pp, pq = _prefix(p), _prefix(q)

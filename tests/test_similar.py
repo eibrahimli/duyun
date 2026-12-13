@@ -263,3 +263,26 @@ class ReviewRegressionTests(SimilarCase):
         self.assertEqual(similar.normalize_rel("a//b/CLAUDE.md"), "a/b/CLAUDE.md")
         for bad in ("../CLAUDE.md", "a/../../CLAUDE.md", "/etc/CLAUDE.md", "~/CLAUDE.md", "", "a/\x00"):
             self.assertIsNone(similar.normalize_rel(bad))
+
+
+class SecondReviewRegressionTests(SimilarCase):
+    def test_symlink_to_history_is_private(self) -> None:
+        self.add("Always run tests before commit")
+        store.end(self.project, store.load(self.project).rules[0].id, "old", "Ana")
+        rules = self.project / ".claude" / "rules"
+        rules.mkdir(parents=True)
+        os.symlink("../project-memory/history.md", str(rules / "old.md"))
+        self.assertTrue(similar.is_private(self.project, ".claude/rules/old.md"))
+        self.assertEqual(self.sources("never run tests before commit"), [])
+
+    def test_glob_character_is_not_sentence_punctuation(self) -> None:
+        self.assertFalse(similar.is_duplicate(rule("Lint `src/file?`"), rule("Lint `src/file`")))
+        self.assertFalse(similar.is_duplicate(rule("Lint src/file?"), rule("Lint src/file")))
+        self.assertTrue(similar.is_duplicate(rule("Is it the file?"), rule("is it the file")))
+
+    def test_brace_globs_overlap_only_their_folders(self) -> None:
+        braces = Scope(False, ("{src,lib}/**/*.ts",))
+        self.assertFalse(similar.scopes_overlap(braces, Scope(False, ("web/**",))))
+        self.assertTrue(similar.scopes_overlap(braces, Scope(False, ("lib/a/**",))))
+        self.assertTrue(similar.scopes_overlap(braces, Scope(False, ("src/x.ts",))))
+        self.assertTrue(similar.scopes_overlap(Scope(False, ("*/{a,b}/**",)), Scope(False, ("web/**",))))
