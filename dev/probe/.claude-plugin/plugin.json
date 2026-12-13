@@ -1,0 +1,8 @@
+{
+  "name": "nsit-probe",
+  "version": "0.0.0",
+  "description": "T00 probe for never-say-it-twice: logs Claude Code hook metadata (never content) to out/",
+  "author": {
+    "name": "eibrahimli"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "context_window": {
+    "context_window_size": 200000
+  },
+  "cwd": "/tmp/nsit-demo",
+  "duration_ms": 900,
+  "effort": {
+    "level": "medium"
+  },
+  "error": "Exit code 1\nnpm ERR! Test failed.",
+  "hook_event_name": "PostToolUseFailure",
+  "is_interrupt": false,
+  "model": "claude-sonnet-5-5",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "tool_input": {
+    "command": "npm test",
+    "description": "Run tests"
+  },
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_test_0001",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}

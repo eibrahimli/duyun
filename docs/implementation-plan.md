@@ -64,14 +64,14 @@ Each rule is one block (D2). Text outside the blocks is kept exactly as written.
 
 | Event (matcher) | What it does |
 |---|---|
-| `SessionStart` | Reset the shown-rules record (kept on `resume`); note staged changes (O4); derive clear written rules; check expiry, including merges made between sessions; staleness; secret report; add global rules and notices |
-| `UserPromptSubmit` | Spot decision or correction wording and nudge toward the skill; add rules whose keywords match |
+| `SessionStart` | Reset the shown-rules record (kept on `resume`); note staged changes (O4); derive clear written rules; check expiry, including merges made between sessions; staleness; secret report; add global rules and notices, and on `resume` also queue them for the first prompt (V4) |
+| `UserPromptSubmit` | Add what a `resume` queued, once (V4); spot decision or correction wording and nudge toward the skill; add rules whose keywords match |
 | `PreToolUse` (`Read`) | Add rules whose paths match. They arrive with the file, before any edit |
 | `PreToolUse` (`Edit\|Write\|NotebookEdit\|Bash`) | Guard memory files; check instruction-file edits for secrets; `ask` for `nsit replace\|end\|allow`; pause (D3); block (D4) after a live expiry recheck; add scope-only rules, which arrive with the result |
 | `PostToolUse` (`Edit\|Write\|NotebookEdit\|Bash`) | Track the last edit (including `git add`) and required commands, also within an `&&` chain; record confirmed violations; note `nsit` writes and confirmed fixes; check expiry after git commands that move refs |
 | `PostToolUseFailure` (`Bash`) | Record the failure signature |
 | `Stop` | Secret report; capture backstop (at most one extra turn per prompt, D7) |
-| `SessionEnd` | End this session's `session` rules; delete the session file |
+| `SessionEnd` | End this session's `session` rules; delete the session file. `/clear` ends the session too (V3) |
 
 ### Interfaces (`lib/nsit/`)
 
@@ -98,7 +98,7 @@ hooks    capture, deliver, enforce, expiry, stale and sweep each define the hand
          (payload: dict, root: Path) -> dict | None; dispatch merges results (deny > ask > context, joined within the limit)
 cli      nsit add [--distinct ID] | adopt ID|FILE:LINE | replace ID|FILE:LINE    (stdin as below)
          nsit end ID --reason T | allow ID | breach ID | keep ID | list | similar T | --version
-         stdin: `key: value` lines, one list item per repeated key (O3); JSON with the same keys also works. Keys: title,
+         stdin: `key: value` lines, one list item per repeated key (O3); JSON with the same keys also works (not sent by the skill, V2). Keys: title,
          why, by, global, path, command, keyword, forbid_path, forbid_command, requires, ref, until, enforce (advisory only)
          exit 0 done · 1 refused (the message says why) · 2 usage error
 ```
@@ -124,6 +124,41 @@ cli      nsit add [--distinct ID] | adopt ID|FILE:LINE | replace ID|FILE:LINE   
 5. **RF5 Large repos:** `SessionStart` under 1 s on 10k files and 5k commits (folder walks and `git log` bounded, results cached). Test in T10.
 6. **RF6 Odd input and parallel use:** invalid UTF-8 (payloads, stdin, memory files, `.env`, git output), SHA-256 repositories (64-character IDs), and two sessions at once in one project. Never crash, and never mix sessions. Tests in T01, T02, T04, T05 and T07–T10.
 
+## Verified behaviour
+
+Checked in T00 on 2026-12-13 with Claude Code 2.1.346 on macOS, through `dev/probe/run` on a throwaway project: headless runs (`-p`, `stream-json` with hook events) and interactive runs driven through a terminal. **Flag** marks a difference from what the plan assumed; Decisions V1–V6 settle them.
+
+- **Loading and environment**
+  - Confirmed: only `nsit-probe` loads (plus Claude Code's built-in `cc-plugin-*` plugins), its `SessionStart` `systemMessage` shows, and `solution/` doesn't load.
+  - Confirmed: hooks get `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and `CLAUDE_PROJECT_DIR` (equal to the payload's `cwd`); `CLAUDE_ENV_FILE` only at `SessionStart`. `bin/` is on the Bash `PATH`, and plugin variables are not set in Bash.
+  - **Flag (T01, V1):** `CLAUDE_PROJECT_DIR` is not set in Bash either, so `nsit` run by Claude always finds the root through the fallbacks (memory folder, git top level, current folder).
+  - Confirmed: `allowed-tools: Bash(nsit add *)` runs `nsit add … <<'EOF'` without a prompt; `nsit list` and `nsit end` still need approval.
+  - **Flag (T12, V6):** `claude plugin validate` warns that claude.ai refuses plugins with files in `bin/`. Claude Code and marketplace installs load them; only a claude.ai directory submission is affected.
+- **Context and decisions**
+  - Confirmed for Read, Edit, Write and Bash (the tools tested): `PreToolUse` `additionalContext` reaches Claude with the tool result. It is recorded before the result and read on the next model call, after the tool ran. Read context therefore arrives before any edit; Edit, Write and Bash context only after.
+  - Confirmed: `deny` reasons reach Claude as the tool error `PreToolUse:<Tool> hook error: <reason>`, for Bash and Write.
+  - Confirmed (O1), tested on Bash: a hook `ask` shows "Do you want to proceed?" with the reason and `[plugin:<name>]` in all six modes: default (named `manual` in the CLI, `default` in payloads), acceptEdits, plan, auto, dontAsk and bypassPermissions. Esc leaves the action undone. In headless `-p` runs an `ask` is denied automatically with its reason, even in bypassPermissions and with an allow rule. Nothing custom is needed.
+- **Session events**
+  - Confirmed: plain stdout and JSON `additionalContext` from `SessionStart` and `UserPromptSubmit` both reach Claude, also from two hooks on one event.
+  - Confirmed: `compact` fires after `PreCompact` (`trigger: manual`), and its context is added after the compact boundary. `clear` fires and its context arrives. `resume` keeps the `session_id`.
+  - **Flag (T07, T08, V3):** `/clear` ends the session (`SessionEnd`, `reason: clear`) and starts one with a **new** `session_id`. Shown-rules records reset as intended, but `session` rules would end at `/clear`.
+  - **Flag (T07, T08, T10, V4):** context from `SessionStart` on `resume` is not reliable. Claude saw it in 2 of 3 resumed sessions; in the third (resumed 4 times, headless and interactive) it never arrived and the transcript holds no trace of it. Notices meant for a resumed session need a second route, such as the first `UserPromptSubmit`.
+  - `SessionEnd` reasons seen: `prompt_input_exit`, `clear`, `other` (headless).
+- **Tool results and Stop**
+  - Confirmed: `PostToolUse` fires when Read, Edit, Write, NotebookEdit or Bash succeeds. The Bash `tool_response` has `stdout`, `stderr`, `interrupted`, `isImage` and `noOutputExpected`, and no exit code.
+  - Confirmed: a non-zero Bash exit fires only `PostToolUseFailure`, with `error` starting `Exit code N` (seen 1 and 3) and `is_interrupt: false`.
+  - A tool call refused by input validation (NotebookEdit on a file not yet read) fires no hook at all.
+  - Confirmed: a `Stop` block continues the turn once; the next `Stop` has `stop_hook_active: true`. **Flag (T06, V5):** the user sees "Stop hook reported a problem" and a "stop hook problem" status, so the backstop reason must read well to a person.
+- **Heredoc input (O3)**
+  - Confirmed: a `key: value` payload with repeated keys, quotes, backticks, `$()` and non-ASCII text, piped through a quoted heredoc, reaches stdin byte for byte (SHA-256 match, heredoc adds the final newline). `PreToolUse` sees the whole command (same length).
+  - **Flag (T05, T06, V2):** a JSON payload arrives byte for byte when it runs, but Claude Code's own Bash check stops it ("Contains brace with quote character (expansion obfuscation)"), even under `allowed-tools: Bash(nsit add *)`. Through the skill, only `key: value` input runs without a prompt.
+- **Other**
+  - Confirmed: subagent tool calls carry `agent_id` and `agent_type` (`SubagentStop` adds `agent_transcript_path`); the main agent's calls have neither. `SubagentStop` had an empty `agent_type` in 2 of 3 calls.
+  - Tool names: `Read`, `Edit`, `Write`, `NotebookEdit` (input `notebook_path`, `cell_id`, `new_source`; a deferred tool Claude loads through `ToolSearch`), `Bash`, `Agent` (subagents), `ToolSearch`. Matchers `Read` and `Edit|Write|NotebookEdit|Bash` match as intended.
+  - Payload keys: `session_id`, `transcript_path`, `cwd` and `hook_event_name` everywhere. `permission_mode` on tool events, `UserPromptSubmit`, `Stop` and `SubagentStop`, never on `SessionStart` or `SessionEnd`. `prompt_id` (usable for "once per prompt", D7) on all of those plus `SessionEnd`, `PreCompact` and `SessionStart` from `compact`, but not on `SessionStart` from `startup`, `resume` or `clear`. Other keys come and go (`scratchpad_dir`, `model`, `effort`), so handlers read only what they need. Synthetic examples are in `tests/fixtures/hooks/`.
+  - Cold start, timed from outside over 25 runs of the probe with a fixture (start the interpreter, read stdin, log, reply): median 49 ms on `/usr/bin/python3` 3.9.6, against 26 ms for a bare `python3 -I -c pass`; 20 ms on Homebrew `python3` 3.14. In sessions, where `python3` was 3.14, Claude Code took a median 28 ms per hook (p90 41 ms, max 55 ms, 152 calls, from its `hook_started` and `hook_response` events). On 3.9 expect about 30 ms more per hook. Hooks on one event start together.
+  - Confirmed: a crashing hook (uncaught exception, exit 1) blocks nothing, and Claude isn't told. Exit code 2 was not tested.
+
 ## Tasks
 
 T03 can run alongside T02 and T04. T08, T10 and T11 can run in any order once their dependencies are done.
@@ -133,30 +168,30 @@ Deps: none · Files: `dev/probe/` (plugin `nsit-probe`, `run` script), `tests/fi
 - `dev/probe/run <project>` starts Claude the way `./try-plugin` does, but loads the probe with `--plugin-dir` (`try-plugin` always loads `solution/`).
 - The probe logs only metadata, to `dev/probe/out/` (gitignored): event, key names, value types and lengths, `source`/`tool_name`/`permission_mode`, booleans. It never logs prompts, commands, file contents, paths or environment values. Fixtures are synthetic.
 - Confirm or flag each point before T01, then add a "Verified behaviour" section to this plan.
-- [ ] **Loading and environment:**
+- [x] **Loading and environment:**
   - Only the probe loads: its `SessionStart` message shows, and `solution/` doesn't load.
   - Hooks get `${CLAUDE_PLUGIN_ROOT}` and `CLAUDE_PROJECT_DIR`. `bin/` is on the Bash `PATH`, but plugin variables are not set in Bash; record whether `CLAUDE_PROJECT_DIR` is.
   - `allowed-tools: Bash(nsit add *)` skips the prompt for that subcommand only, also when the command carries a heredoc.
-- [ ] **Context and decisions:**
+- [x] **Context and decisions:**
   - `additionalContext` arrives with the Read result, but for Edit, Write and Bash only after the tool has run.
   - `deny` reasons reach Claude.
   - Record in which permission modes a hook `ask` shows a dialog (default, acceptEdits, plan, bypass, auto). Approval relies on it, and nothing custom is added unless a mode skips it (O1).
-- [ ] **Session events:**
+- [x] **Session events:**
   - Both plain stdout and JSON `additionalContext` from `SessionStart` and `UserPromptSubmit` reach Claude.
   - The `compact` and `clear` sources fire. Record whether `resume` keeps the `session_id`.
-- [ ] **Tool results and Stop:**
+- [x] **Tool results and Stop:**
   - `PostToolUse` fires when Edit, Write or Bash succeeds.
   - `PostToolUseFailure` fires on a non-zero Bash exit, with an `error` that starts `Exit code N`.
   - A `Stop` block continues the turn once (`stop_hook_active`).
-- [ ] **Heredoc input (O3):** `key: value` payloads (with repeated keys) and JSON payloads that Claude pipes through a quoted heredoc reach stdin byte for byte (SHA-256 match), even with quotes, backticks, `$()` and non-ASCII text. `PreToolUse` sees the whole command (compared by length only).
-- [ ] **Other:** subagent calls carry `agent_id`. Exact tool names are listed. Cold-start hook time is measured. A crashing hook blocks nothing.
+- [x] **Heredoc input (O3):** `key: value` payloads (with repeated keys) and JSON payloads that Claude pipes through a quoted heredoc reach stdin byte for byte (SHA-256 match), even with quotes, backticks, `$()` and non-ASCII text. `PreToolUse` sees the whole command (compared by length only).
+- [x] **Other:** subagent calls carry `agent_id`. Exact tool names are listed. Cold-start hook time is measured. A crashing hook blocks nothing.
 
 ### T01 Plugin skeleton, test runner and environment
 Deps: T00 · Files: `.claude-plugin/plugin.json`, `../.claude-plugin/marketplace.json`, `hooks/hooks.json`, `hooks/dispatch.py`, `bin/nsit`, `skills/remember/SKILL.md` (stub), `lib/nsit/__init__.py`, `lib/nsit/env.py`, `dev/test`, `tests/test_dispatch.py`, `tests/test_env.py`
 - Set the manifest owner (`eibrahimli`) and description.
 - `dispatch.py` puts `lib/` on `sys.path`, routes events to handlers, merges their results, and turns any exception into exit 0.
 - `dev/test` runs `unittest` on `/usr/bin/python3` and on the newest `python3`.
-- **Root:** hooks use `CLAUDE_PROJECT_DIR`. The CLI uses `CLAUDE_PROJECT_DIR` if set, else the nearest folder above that holds `.claude/project-memory/`, else the git top level, else the current folder.
+- **Root:** hooks use `CLAUDE_PROJECT_DIR`. The CLI uses `CLAUDE_PROJECT_DIR` if set, else the nearest folder above that holds `.claude/project-memory/`, else the git top level, else the current folder. Claude's Bash doesn't set `CLAUDE_PROJECT_DIR` (V1), so there the CLI finds the root through the memory folder, which `SessionStart` creates together with `.state/`.
 - **Git:** `run_git` detects folders that aren't repos, and shallow clones.
 - **State:** `.state/` is created together with its `.gitignore`. State holds only IDs, commit IDs, branch names, paths, counters, booleans, globs, failure signatures, file hashes and source references with line hashes. Any other text is refused.
 - **Writes:** `update_state` writes atomically (`os.replace`) while holding `fcntl.flock` on `.state/lock`. Corrupt files are reset. Session files older than 7 days are removed.
@@ -165,7 +200,7 @@ Deps: T00 · Files: `.claude-plugin/plugin.json`, `../.claude-plugin/marketplace
 - [ ] Every hook fires without errors in a try-plugin session. Claude can run `nsit --version` as a plain command.
 - [ ] Tests pass on both interpreters. A handler that raises, or a payload that isn't valid UTF-8, gives exit 0 and no output (RF6).
 - [ ] Two processes writing at once never corrupt the state, and corrupt JSON recovers. Two sessions in one project never read each other's session file (RF6).
-- [ ] From a subfolder, and in a monorepo whose project is a subfolder of the repo, the CLI and the hooks find the same root.
+- [ ] From a subfolder, and in a monorepo whose project is a subfolder of the repo, the CLI (with `CLAUDE_PROJECT_DIR` unset, as in Claude's Bash) and the hooks find the same root.
 - [ ] `git check-ignore` confirms `.state/` is ignored. Free text is refused. No call creates `.git/index.lock`. Outside a repo, every function returns cleanly, and in a SHA-256 repository `repo_info` gives 64-character IDs (RF6).
 - [ ] A symlinked `state.json`, lock file or `.state/` folder is neither read nor written, and its target stays untouched.
 
@@ -213,7 +248,7 @@ Deps: T01, T02 · Files: `lib/nsit/store.py`, `tests/test_store.py`, `tests/fixt
 
 ### T05 `nsit` CLI, duplicates and replacement
 Deps: T02, T03, T04 · Files: `lib/nsit/cli.py`, `lib/nsit/similar.py`, `bin/nsit`, `tests/test_cli.py`, `tests/test_similar.py`
-- Subcommands `add`, `list` and `end`. Stdin takes `key: value` lines, one list item per repeated key, or JSON with the same keys (O3). Input that isn't valid UTF-8 is refused. Fields, globs and every text field are checked before any write.
+- Subcommands `add`, `list` and `end`. Stdin takes `key: value` lines, one list item per repeated key, or JSON with the same keys for callers other than the skill (O3, V2). Input that isn't valid UTF-8 is refused. Fields, globs and every text field are checked before any write.
 - `by` is the person who made the decision, if the input names them. Otherwise it is `git config user.name`, otherwise "user". Email addresses are refused (D5).
 - The date and HEAD commit are filled in automatically. `end` relies on `store.end` to withhold text that fails `secrets.check` (T04).
 - `find` scores memory rules and instruction-file lines (never private ones) by word overlap, `difflib` and shared backticked terms and paths. Labels:
@@ -234,16 +269,16 @@ Deps: T01, T05 · Files: `skills/remember/SKILL.md`, `lib/nsit/capture.py`, `tes
 - The description starts with what triggers the skill. `allowed-tools` lists only safe subcommands: this task adds `add`, `list` and `similar`, and T08 and T09 add theirs.
 - **When to record:** decisions, corrections, lessons, endings, broken written rules.
 - **How to write a rule:** one imperative sentence; the why; who decided; the narrowest scope; 2–4 keywords; `forbid` or `requires` only for clear actions; lessons get the failing command as `forbid` and `enforce: advisory`, so they can pause but never block; and `until:` with a branch and target, a path, or a date.
-- **Flow:** run `similar`, then `add`, `add --distinct` or `replace`, with `key: value` input (O3).
+- **Flow:** run `similar`, then `add`, `add --distinct` or `replace`, with `key: value` input (O3), never JSON: Claude Code stops a heredoc that holds a brace next to a quote and asks for approval (V2). Whether rule text holding such a pair triggers the same prompt is untested; if it does, the user approves it.
 - **Always:** get the user's explicit OK before `replace`, `end` or `allow`. Name `.env` keys, never values, and never write a secret into any file, private instruction files included.
 - **Cues:** from now on, always, never, don't, stop, instead, we decided/agreed, until, for now, because, "no, use…", "that's wrong". A cue nudges Claude toward the skill.
 - **Failure signature:** executable and exit code, plus the first argument only if it is a plain word (`install`, `test:unit`) that passes `secrets.check`. If the check fails, nothing is recorded.
 - **Confirmed fix:** `on_post_tool` notes `nsit` writes, and a fix: a failed command followed in the same turn by a successful *different* command that does the same job, so it addresses that failure. The same job means the same subcommand, script or target (`npm test` → `pnpm test`, `make build` → `make build ENV=dev`), or the failed executable run another way (`pytest` → `python -m pytest`). Sharing only the executable isn't enough (`npm --version` after `npm test`), and info commands such as `--version` or `--help` never count. Re-running the same command, or a failure with no success, teaches nothing.
-- **Stop backstop:** `on_stop` blocks at most once per prompt, when a cue or a confirmed fix had no `nsit` write. All reasons go in one message (D7), and a fix is asked for as an advisory lesson.
+- **Stop backstop:** `on_stop` blocks at most once per prompt, when a cue or a confirmed fix had no `nsit` write. All reasons go in one message (D7), and a fix is asked for as an advisory lesson. The user sees that message under "Stop hook reported a problem" (V5), so it is one or two plain sentences that name the plugin, what went unrecorded and what Claude will do next.
 - [ ] In a real session, "from now on use pnpm, npm breaks the lockfile" leads to a correct `nsit add` with `key: value` input. `/never-say-it-twice:remember` works.
 - [ ] A request that contains a secret is stored with only a reference to its key.
 - [ ] Cue phrases nudge; neutral prompts don't. Fenced code and long pasted blocks are ignored, with at most one nudge per prompt (RF3).
-- [ ] Failure records hold no output and no other arguments: a `curl` URL with credentials (built at test time) leaves only `curl`. `npm test` failing then `pnpm test` passing is a confirmed fix, and so are `make build` → `make build ENV=dev` and `pytest` → `python -m pytest`. `npm --version` or `npm install` passing after `npm test` fails is not, nor is `npm test` failing then passing, or only failing. `Stop` blocks once, then passes.
+- [ ] Failure records hold no output and no other arguments: a `curl` URL with credentials (built at test time) leaves only `curl`. `npm test` failing then `pnpm test` passing is a confirmed fix, and so are `make build` → `make build ENV=dev` and `pytest` → `python -m pytest`. `npm --version` or `npm install` passing after `npm test` fails is not, nor is `npm test` failing then passing, or only failing. `Stop` blocks once, then passes, and its reason names the plugin and reads as plain sentences (V5).
 - [ ] Together with T07 and T09, a lesson recorded in one session pauses the same failing command once in the next, and is never counted as a violation or blocked.
 
 ### T07 Delivery at the right moment
@@ -254,10 +289,11 @@ Deps: T01, T03, T04 · Files: `lib/nsit/deliver.py`, `tests/test_deliver.py`
 - **Pause** (deny once, D3) only for a breaking action of a rule this agent hasn't been shown this session. The reason lists every rule involved and what would satisfy it, for example "run `make lint` first". Written and adopted lines are cited as file:line, not quoted.
 - **Last edit (O4):** Claude's last successful Edit, Write, NotebookEdit or `git add` this session. Changes already staged at `SessionStart` count as an edit made before the session. A `requires` command counts if it succeeded after the last edit, including earlier in the same `&&` chain (not across `;`, `||` or `|`). No edits and nothing staged means no pause.
 - Never pause for rules already shown, on Read, for scope-only matches, or on commands that can't be parsed.
+- **Resume (V4):** `SessionStart` context on `resume` doesn't always reach Claude. Everything it adds on `resume` is also queued in the session file, and the first `UserPromptSubmit` of that session adds it again, once, within that hook's limit (the rest as a count plus a pointer to `nsit list`).
 - [ ] An `api/**` rule appears when reading `api/x.ts`, but not for `web/y.ts` and not at start. A new file written under `api/` gets the rule with the result, without a pause. A keyword rule appears only on matching prompts. An `api/**` rule with keyword "validation" and command `npm *` stays out of a prompt about validation that names no `api/` path and out of `npm install` in `web/`, but applies to `cd api && npm install`.
 - [ ] `npm install` pauses once for an unseen "use pnpm" rule; a retry passes the pause.
 - [ ] For "run `make lint` before `git commit *`": no pause when lint succeeded after the last edit, or in `make lint && git commit`; a pause when an edit came after lint, in `make lint; git commit`, or with changes staged before the session; no pause with no edits and nothing staged.
-- [ ] A subagent gets its own pause. Two parallel sessions keep separate shown rules, pauses and edit tracking (RF6). Global rules return after `/compact`. 50 global rules fit within the limits.
+- [ ] A subagent gets its own pause. Two parallel sessions keep separate shown rules, pauses and edit tracking (RF6). Global rules return after `/compact`. After a `resume`, the first prompt carries what `SessionStart` added on that resume, and later prompts don't (V4). 50 global rules fit within the limits.
 
 ### T08 Temporary rules and expiry
 Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `skills/remember/SKILL.md`, `tests/test_expiry.py`
@@ -274,12 +310,12 @@ Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `skills/remember/SKILL.md`, `test
   - a merge in progress or only staged (`MERGE_HEAD`).
   Merges on the remote count once the user fetches or pulls.
 - **`exists`** means on disk and in git's index (staged or committed); **`missing`** means gone from both. Untracked files and unstaged deletions are unclear. Without git, the disk decides.
-- **`session`:** the rule carries its session ID and applies only in that session (kept on `resume`). It ends at that session's `SessionEnd`, or, if that never ran, when the session file is purged.
+- **`session`:** the rule carries its session ID and applies only in that session (kept on `resume`). `/clear` starts a new session ID with no link to the old one, so it ends the rule (V3). It ends at that session's `SessionEnd`, or, if that never ran, when the session file is purged.
 - **When it runs:** at `SessionStart` (which covers merges made between sessions), after git merge, pull, fetch, push, checkout, switch, rebase, reset or commit, and live before any block (T09). Expiry moves the rule to history with its evidence (text withheld if a secret is found, T04; if the check fails, the rule stays and the next check tries again) and tells Claude.
 - **Partial evidence:** a deleted branch, or a tip in the target without proof, gives one notice per session suggesting `nsit end`. `nsit keep ID` (added to the skill) silences the notice until the evidence changes.
 - [ ] A merge commit made after the rule was recorded expires it, citing its commit ID, also when the merge happened between sessions and in a SHA-256 repository (RF6). A branch that was observed and later fast-forwarded expires it too, even after more commits.
 - [ ] These stay active: a branch with commits after its merge, a new empty branch, a squash merge, an uncommitted merge, and a fast-forward that was never observed. Changing commit dates changes nothing.
-- [ ] `exists` and `missing` follow the index, not untracked files or unstaged deletions. A past date expires the rule. A `session` rule doesn't show in a parallel session and is gone after its session ends. `nsit keep` silences the notice.
+- [ ] `exists` and `missing` follow the index, not untracked files or unstaged deletions. A past date expires the rule. A `session` rule doesn't show in a parallel session and is gone after its session ends, also by `/clear`. `nsit keep` silences the notice.
 
 ### T09 Enforcement, adoption and approvals
 Deps: T05, T07, T08 · Files: `lib/nsit/enforce.py`, `lib/nsit/cli.py`, `skills/remember/SKILL.md`, `tests/test_enforce.py`
@@ -341,7 +377,7 @@ Deps: T06–T11 · Files: `README.md`, both manifests; the end-to-end runs use a
   - why it reads `.env`, and that the values stay in memory;
   - which operations need approval;
   - its limits: writes made through Bash bypass path globs and edit tracking.
-- Check `name`, `version` and `description` in both manifests. Record a demo video of 3 minutes or less.
+- Check `name`, `version` and `description` in both manifests. `claude plugin validate` warns that claude.ai refuses plugins with files in `bin/`; that doesn't apply, because the hand-in installs from the marketplace in Claude Code, which loads `bin/` (V6). Record a demo video of 3 minutes or less.
 - [ ] **Jobs 1 and 3:** a decision comes back in session 2 with who, when and why. A scoped rule appears only in its folder, task or command. Lint-before-commit pauses only when an edit came after the last lint.
 - [ ] **Job 2:**
   - "Leave the checkout page alone until redesign is merged" survives a new empty branch and further commits, then ends after a real merge, including one made between sessions.
@@ -372,10 +408,16 @@ All decided and built in: D1–D10 (D2 now also handles ID collisions, T04) and 
 |---|---|---|
 | O1 | Approval uses the hook `ask` dialog. T00 checks it in every permission mode before anything custom is considered | T00, T09 |
 | O2 | Private instruction files, including `CLAUDE.local.md` in any letter case, are excluded from reading, editing and enforcement | T05, T09, T10 |
-| O3 | `key: value` input, with a repeated key for each list item; JSON with the same keys also works | T05, T06 |
+| O3 | `key: value` input, with a repeated key for each list item; JSON with the same keys also works for callers other than the skill (V2) | T05, T06 |
 | O4 | The last edit includes `git add` and changes staged before the session; a `requires` command earlier in the same `&&` chain counts | T07 |
 | O5 | No direct `nsit block`: blocking starts only from a confirmed violation | T09 |
 | O6 | Missing scripts and targets get name suggestions, with no git history; installed tools aren't missing scripts | T10 |
 | R1 | The secret gate checks only the new text Claude is about to write into a private file, never opening or changing the file | T09 |
 | R2 | A lesson gives at most one reminder (a pause) before its failed command is repeated, and never becomes a blocking rule | T06, T07, T09 |
 | R3 | Clear written rules come only from the strict pattern; anything else needs `nsit adopt` | T09 |
+| V1 | Claude's Bash has no `CLAUDE_PROJECT_DIR`: the CLI finds the root through the memory folder that `SessionStart` creates | T01 |
+| V2 | The skill sends only `key: value` input, because Claude Code stops JSON heredocs for approval | T05, T06 |
+| V3 | `/clear` is a session end: `session` rules, exceptions and the shown-rules record end with it, since the new session ID has no link to the old one | T07, T08 |
+| V4 | What `SessionStart` adds on `resume` is added again, once, at the first prompt of that session | T07 |
+| V5 | The Stop backstop reason is written for the user too, because it shows as "Stop hook reported a problem" | T06 |
+| V6 | Keep `bin/nsit`: the hand-in installs from the marketplace in Claude Code, where `bin/` loads; claude.ai's refusal doesn't apply | T01, T12 |

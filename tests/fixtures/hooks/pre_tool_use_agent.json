@@ -1,0 +1,23 @@
+{
+  "context_window": {
+    "context_window_size": 200000
+  },
+  "cwd": "/tmp/nsit-demo",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "model": "claude-sonnet-5-5",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "tool_input": {
+    "description": "Run a check",
+    "prompt": "Run the tests.",
+    "run_in_background": false,
+    "subagent_type": "general-purpose"
+  },
+  "tool_name": "Agent",
+  "tool_use_id": "toolu_test_0001",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}

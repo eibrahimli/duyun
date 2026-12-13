@@ -1,0 +1,60 @@
+#!/usr/bin/env -S python3 -I
+"""nsit-probe stand-in for the real `nsit` CLI (T00).
+
+Logs metadata only to ../out/bin.jsonl: the subcommand (when it is a known one),
+argument count, stdin length / SHA-256 / line count, whether stdin is non-ASCII
+or ends with a newline, which plugin variables are set (booleans) and whether
+this bin/ folder is on PATH. Prints the stdin length and SHA-256, so the caller
+can compare them with the payload it meant to send.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import select
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(os.path.dirname(HERE), "out")
+KNOWN = {"add", "adopt", "replace", "end", "allow", "breach", "keep", "list", "similar", "--version", "env"}
+ENV_NAMES = ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "CLAUDE_PROJECT_DIR", "CLAUDE_ENV_FILE", "CLAUDECODE")
+
+
+def read_stdin() -> bytes:
+    if sys.stdin is None or sys.stdin.isatty():
+        return b""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 2.0)
+    except (OSError, ValueError):
+        return b""
+    return sys.stdin.buffer.read() if ready else b""
+
+
+def main() -> int:
+    sub = sys.argv[1] if len(sys.argv) > 1 else ""
+    data = read_stdin()
+    path_dirs = [os.path.realpath(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    rec = {
+        "subcommand": sub if sub in KNOWN else ("" if not sub else "other"),
+        "argc": len(sys.argv) - 1,
+        "stdin_bytes": len(data),
+        "stdin_sha256": hashlib.sha256(data).hexdigest(),
+        "stdin_lines": data.count(b"\n"),
+        "stdin_non_ascii": any(b > 127 for b in data),
+        "stdin_ends_newline": data.endswith(b"\n"),
+        "env_set": {n: n in os.environ for n in ENV_NAMES},
+        "bin_on_path": os.path.realpath(HERE) in path_dirs,
+    }
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "bin.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    print("nsit-probe: %s, %d bytes, sha256 %s" % (rec["subcommand"] or "-", len(data), rec["stdin_sha256"]))
+    if sub == "env":
+        print("set: " + ", ".join("%s=%s" % (k, "yes" if v else "no") for k, v in rec["env_set"].items()))
+        print("bin on PATH: %s" % ("yes" if rec["bin_on_path"] else "no"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

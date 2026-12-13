@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# dev/probe/run: start Claude in another project with only the nsit-probe plugin loaded (T00).
+# Same setup as ./try-plugin (own settings, plugins and auto memory left out), but loads dev/probe
+# instead of solution/. Hook metadata goes to dev/probe/out/ (gitignored).
+#
+# Usage:
+#   dev/probe/run ~/some-project                     interactive session
+#   dev/probe/run ~/some-project -p "prompt"         any claude option works after the folder
+#   NSIT_PROBE=stop_block,prectx dev/probe/run ...   turn on optional answers (see hooks/probe.py)
+set -euo pipefail
+probe="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$probe/../.." && pwd)"
+
+if [ $# -lt 1 ] || [ ! -d "$1" ]; then
+  echo "Usage: dev/probe/run <project folder> [claude options]"
+  exit 2
+fi
+project="$(cd "$1" && pwd)"
+shift
+case "$project/" in "$repo"/*)
+  echo "Point the probe at a project outside this repo."
+  exit 2 ;;
+esac
+command -v claude >/dev/null || { echo "Claude Code is not installed"; exit 1; }
+
+cd "$project"
+unset CLAUDE_CODE_PLUGIN_DIRS
+CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+ENABLE_CLAUDEAI_MCP_SERVERS=false \
+exec claude --setting-sources project,local --plugin-dir "$probe" "$@"

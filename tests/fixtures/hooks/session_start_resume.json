@@ -1,0 +1,11 @@
+{
+  "context_tokens": 1200,
+  "cwd": "/tmp/nsit-demo",
+  "estimated_cache_write_usd": 0.01,
+  "hook_event_name": "SessionStart",
+  "prompt_cache_likely_expired": false,
+  "seconds_since_last_response": 30,
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "source": "resume",
+  "transcript_path": "/tmp/nsit-home/.claude/projects/-tmp-nsit-demo/00000000-0000-4000-8000-000000000001.jsonl"
+}
