@@ -301,7 +301,7 @@ Deps: T01, T03, T04 · Files: `lib/nsit/deliver.py`, `tests/test_deliver.py`, `l
 - [ ] A subagent gets its own pause. Two parallel sessions keep separate shown rules, pauses and edit tracking (RF6). Global rules return after `/compact`. After a `resume`, the first prompt carries what `SessionStart` added on that resume, and later prompts don't (V4). 50 global rules fit within the limits.
 
 ### T08 Temporary rules and expiry
-Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `skills/remember/SKILL.md`, `tests/test_expiry.py`
+Deps: T05, T07 · Files: `lib/nsit/expiry.py`, `lib/nsit/cli.py`, `skills/remember/SKILL.md`, `tests/test_expiry.py`
 - **Session file cleanup:** at `SessionEnd` (any reason, `clear` included), after ending the session's `session` rules, delete `.state/session-<id>.json` under the state lock, without following symlinks. Files whose `SessionEnd` never ran go in the 7-day purge (T01).
 - **Kinds:** `merged <branch-glob> -> <target>`, `exists <path>`, `missing <path>`, `date YYYY-MM-DD`, `session` and `manual`. For `merged`, the target defaults to `origin/HEAD`, otherwise `main` or `master`. Evidence is commit IDs and ancestry only, never commit or author dates. When the evidence is unclear, the rule stays active.
 - **Observations:** `add` records the target's commit ID. `add` and every check record each matching branch's tip, and whether the target (local or remote-tracking) contains it.
