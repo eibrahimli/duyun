@@ -869,14 +869,15 @@ def command_parts(cmd: str, cwd: Optional[str]) -> Optional[List[Part]]:
 
 # Commands that can end the shell, or make it exit 0, before later parts run.
 _ENDERS = frozenset({"exit", "return", "logout", "trap", "kill"})
-_EXEC = re.compile(r"(?<![\w.-])exec(?![\w.-])")
+# exec where a command starts (after VAR=value words), not as an argument (pnpm exec lint)
+_EXEC = re.compile(r"(?:^|[;&|(){}\n`])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*exec(?=\s|$|[;&|)])")
 
 
 def succeeded(cmd: str, cwd: Optional[str]) -> Optional[Tuple[List[Part], FrozenSet[int]]]:
     """``command_parts``, and the indices of the parts that certainly succeeded when the
     whole command exits 0 (T07: required commands done in a chain). Nothing is proven
     when a part could end the shell early with status 0 (exit, return, logout, trap,
-    kill, or exec anywhere in the text): the parts after it may never have run."""
+    kill, or exec at the start of a command): the parts after it may never have run."""
     if not isinstance(cmd, str) or len(cmd) > MAX_COMMAND:
         return None
     try:

@@ -578,6 +578,13 @@ class ConditionNeeds(unittest.TestCase):
             self.assertTrue(found is None or found[1] == frozenset(), cmd)
         self.assertEqual(len(globs.succeeded("make lint && echo exited", ".")[1]), 2)
 
+    def test_exec_as_an_argument_is_not_the_shell_exec(self) -> None:
+        self.assertEqual(globs.succeeded("pnpm exec lint", ".")[1], frozenset({0}))
+        self.assertEqual(len(globs.succeeded("pnpm exec lint && git commit -m x", ".")[1]), 2)
+        self.assertEqual(len(globs.succeeded("docker compose exec web make lint", ".")[1]), 1)
+        for cmd in ("VAR=1 exec true; make lint", "make a && exec true; make lint", "(exec true); make lint"):
+            self.assertEqual(globs.succeeded(cmd, ".")[1], frozenset(), cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
