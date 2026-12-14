@@ -573,7 +573,8 @@ class SkillTest(CaptureCase):
     def test_allowed_tools_are_only_the_safe_subcommands(self) -> None:
         fields, _ = self.frontmatter()
         tools = [t.strip() for t in fields["allowed-tools"].split(",")]
-        self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)"])
+        self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)",
+                                 "Bash(nsit keep *)"])  # keep: T08
 
     def test_body_covers_the_flow(self) -> None:
         _, body = self.frontmatter()
