@@ -338,6 +338,7 @@ NOT_FIXES = [
     ("cd a && npm test", "cd b && pnpm test"),  # another folder
     ("npm test", "pnpm test || echo failed"),   # success the shell doesn't prove
     ("npm test", "if true; then pnpm test; fi"),
+    ("npm test", "pnpm test | tail -5"),         # a pipe hides pnpm's status (restored after review)
     ("npm test", "pnpm test &"),
     ("npm test", "! pnpm test"),
     ("npm test | tail -5", "pnpm test"),
@@ -612,7 +613,9 @@ def out(stdout: str, stderr: str = "") -> dict:
 
 class PipedTest(CaptureCase):
     """T12 end to end: Claude runs `make test 2>&1 | tail -30`. The pipe exits 0, so Claude
-    Code sends PostToolUse, not PostToolUseFailure, and no failure was ever recorded."""
+    Code sends PostToolUse, not PostToolUseFailure, and no failure was ever recorded.
+    Markers in the output record failures; a piped run proves success only for make, which
+    always prints one when it fails (npm prints nothing when a script exits non-zero)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -624,35 +627,72 @@ class PipedTest(CaptureCase):
     def failures(self) -> list:
         return env.read_state(self.project, SESSION).get("capture", {}).get("failures", [])
 
-    def test_failure_seen_through_a_pipe_then_a_piped_fix(self) -> None:
+    def fresh(self) -> None:
+        FixTest.setUp_session(self)  # type: ignore[arg-type]
+        self.prompt("run the tests")
+
+    def test_failure_seen_through_a_pipe_then_a_piped_make_fix(self) -> None:
         self.piped("make test 2>&1 | tail -30; echo ---; cat Makefile",
-                   "make: ENV is not set\nmake: *** [test] Error 2\n---\ntest:\n")
-        self.assertEqual(len(self.failures()), 1)
-        self.piped("make test ENV=test 2>&1 | tail -30", "tests ok\n")
+                   "make: ENV is not set\nmake: *** [test] Error 1\n---\ntest:\n")
+        self.assertEqual(self.failures()[0]["sig"], capture._hash("sig", "make", "2", "test"), "make exits 2")
+        self.piped("npm run db:seed 2>&1 | tail -5; ENV=test make test 2>&1 | tail -30", "seeded\ntests ok\n")
         self.assertIn("advisory lesson", self.stop_reason())
 
-    def test_markers_name_their_own_command(self) -> None:
+    def test_markers_record_failures_for_the_command_they_name(self) -> None:
         cases = [
-            ("npm test 2>&1 | tail -20", "npm error Missing script: \"test\"\n", "pnpm test 2>&1 | tail -20"),
-            ("pytest 2>&1 | tail -5", "Traceback (most recent call last):\n  boom\n", "python -m pytest | tail -5"),
-            ("yarn test | head", "error Command failed with exit code 1.\n", "pnpm test | head"),
-            ("make build 2>&1 | tail", "make[1]: *** [build] Error 1\n", "make build ENV=dev | tail"),
+            ("npm test 2>&1 | tail -20", "npm error Missing script: \"test\"\n", "pnpm test"),
+            ("yarn test | head", "error Command failed with exit code 1.\n", "pnpm test"),
+            ("pnpm test | tail", " ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  x\n", "npm test"),
+            ("make build 2>&1 | tail", "make[1]: *** [build] Error 1\n", "make build ENV=dev"),
+            ("make nope | tail", "make: *** No rule to make target `nope'.  Stop.\n", "make nope ENV=x"),
             ("cd web && npm run lint 2>&1 | tail", "npm ERR! missing script: lint\n", "cd web && yarn lint"),
         ]
         for failed, output, passed in cases:
             with self.subTest(failed=failed):
-                FixTest.setUp_session(self)  # type: ignore[arg-type]
-                self.prompt("run the tests")
+                self.fresh()
                 self.piped(failed, output)
                 self.assertEqual(len(self.failures()), 1)
-                self.piped(passed, "all good\n")
+                self.ok(passed)  # a proven success
                 self.assertIn("advisory lesson", self.stop_reason())
 
     def test_command_not_found(self) -> None:
         self.piped("pnpm test 2>&1 | tail -5", "bash: pnpm: command not found\n")
-        self.assertEqual(len(self.failures()), 1)
-        self.piped("npm test 2>&1 | tail -5", "ok\n")
+        self.assertEqual(self.failures()[0]["sig"], capture._hash("sig", "pnpm", "127", "test"))
+        self.ok("npm test")
         self.assertIn("advisory lesson", self.stop_reason())
+
+    def test_piped_success_counts_only_for_make(self) -> None:
+        # review: these still fail but show no marker, or (npm) print none at all
+        for failed, passed, output in (("pytest", "python -m pytest 2>&1 | tail -5", "1 failed in 0.1s\n"),
+                                       ("npm test", "pnpm test 2>&1 | tail", "ok\n"),
+                                       ("npm test", "npm test 2>&1 | tail -3", "> exit 3\n"),
+                                       ("cargo test", "cargo test --all 2>&1 | tail", "test result: FAILED\n")):
+            with self.subTest(passed=passed):
+                self.fresh()
+                self.bash_fail(failed)
+                self.piped(passed, output)
+                self.assertEqual(self.stop(), "")
+
+    def test_head_or_a_cut_output_proves_nothing(self) -> None:
+        for passed, output in (("make test ENV=x 2>&1 | head -3", "ok\n"),
+                               ("make test ENV=x 2>&1 | tail", "x" * (capture.MAX_OUTPUT + 10))):
+            with self.subTest(passed=passed):
+                self.fresh()
+                self.bash_fail("make test", code=2)
+                self.piped(passed, output)
+                self.assertEqual(self.stop(), "")
+
+    def test_a_make_marker_blocks_the_make_fix(self) -> None:
+        self.bash_fail("make test", code=2)
+        self.piped("make test ENV=x 2>&1 | tail", "make: *** [test] Error 1\n")
+        self.assertEqual(self.stop(), "")
+
+    def test_a_refused_piped_nsit_add_keeps_the_backstop(self) -> None:
+        # review: `nsit add <<EOF ... | tail` that nsit refused must not count as recorded
+        self.fresh()
+        self.prompt("from now on use pnpm, not npm")
+        self.piped("nsit add <<'EOF' 2>&1 | tail -3\ntitle: Use pnpm\nEOF", "nsit: not saved\n")
+        self.assertIn("lasting rule", self.stop_reason())
 
     def test_a_marker_from_another_command_is_not_this_ones(self) -> None:
         self.piped("make test 2>&1 | tail; npm run x | tail", "npm error Missing script\n")
@@ -660,21 +700,15 @@ class PipedTest(CaptureCase):
         self.piped("make test ENV=dev | tail", "ok\n")
         self.assertEqual(self.stop(), "")
 
-    def test_a_generic_marker_with_two_jobs_is_unclear(self) -> None:
-        self.piped("pytest | tail; python -m pytest | tail", "Traceback (most recent call last):\n")
+    def test_a_marker_with_two_such_jobs_is_unclear(self) -> None:
+        self.piped("make a | tail; make b | tail", "make: *** [a] Error 2\n")
         self.assertEqual(self.failures(), [])
-
-    def test_piped_success_still_failing_is_not_a_fix(self) -> None:
-        self.piped("npm test 2>&1 | tail", "npm error code 1\n")
-        self.piped("pnpm test 2>&1 | tail", " ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  test failed\n")
-        self.assertEqual(self.stop(), "")
 
     def test_filters_that_change_the_output_prove_nothing(self) -> None:
         for failed in ("make test | grep -v Error", "make test | sort", "make test || true | tail",
                        "make test | tail &", "echo $(make test) | tail"):
             with self.subTest(failed=failed):
-                FixTest.setUp_session(self)  # type: ignore[arg-type]
-                self.prompt("run the tests")
+                self.fresh()
                 self.piped(failed, "make: *** [test] Error 2\n")
                 self.assertEqual(self.failures(), [])
 
