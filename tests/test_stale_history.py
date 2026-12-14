@@ -49,6 +49,15 @@ class CommittedTest(HistoryCase):
         self.assertIn("renamed to `src/lib-date.ts` in %s" % moved[:7], stale.notice(f))
         self.assertEqual(len(f.commit), 64 if self.sha256 else 40)
 
+    def test_line_numbers_match_git_after_odd_line_breaks(self) -> None:
+        self.write("src/utils/date.ts")
+        self.write("CLAUDE.md", "# Notes\fpage two\n- Odd \u2028 break\r\n- Dates live in `src/utils/date.ts`.\n")
+        self.commit_all()
+        self.git("mv", "src/utils/date.ts", "src/date.ts")
+        moved = self.commit_all("move")
+        f = self.findings()["src/utils/date.ts"]
+        self.assertEqual((f.ref.source, f.status, f.commit), ("CLAUDE.md:3", "renamed", moved))
+
     def test_deletion_gives_commit(self) -> None:
         self.write("src/old.ts")
         self.write("CLAUDE.md", "- See `src/old.ts`.\n")

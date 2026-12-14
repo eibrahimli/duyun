@@ -184,7 +184,7 @@ _ESCAPED_SPACE = "\x00"
 
 def _prompt_words(root: Path, text: str) -> List[str]:
     """Words of a prompt that may name a path: quoted or backticked spans whole, the rest
-    split on spaces and brackets (so ``[x](api/x.ts)`` gives ``api/x.ts``), with ``\ ``
+    split on spaces and brackets (so ``[x](api/x.ts)`` gives ``api/x.ts``), with ``\\ ``
     kept as a space, a leading ``@`` dropped and the project folder taken off absolute
     paths first (it may hold spaces)."""
     base = str(root).rstrip("/") + "/"
