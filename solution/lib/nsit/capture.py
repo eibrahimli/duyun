@@ -175,8 +175,9 @@ def _piped(command: str, cwd: Optional[str]) -> Optional[Tuple[List[Tuple[List[s
     """(words, folder) of the jobs in a command with a pipe that only passes output on
     (``make test 2>&1 | tail -30; cat Makefile``): parts joined by ``&&``, ``;`` or a pipe
     into tail, head, cat or tee, with no ``||``, background ``&``, ``!``, loop or ``$( )``.
-    None for anything else; else (jobs, whether every filter keeps the output's end). Its
-    exit status proves nothing; its output may (T12)."""
+    None for anything else; else (jobs, whether Claude Code saw the output's end: every
+    filter keeps it and no redirect sends output to a file). Its exit status proves
+    nothing; its output may (T12)."""
     from . import globs
     parts = globs.command_parts(command, cwd)
     shell = _shell_text(command)
@@ -186,6 +187,8 @@ def _piped(command: str, cwd: Optional[str]) -> Optional[Tuple[List[Tuple[List[s
     out, keeps_end = [], True
     for p in parts:
         words = list(p.words)
+        if any(_hides(op, target) for op, target in p.redirects):
+            keeps_end = False  # its output went to a file: what Claude Code saw proves nothing
         if p.joiner not in (None, "&&", ";", "|") or any(globs.SUBSTITUTED in w for w in words):
             return None
         if p.joiner == "|":
@@ -200,6 +203,14 @@ def _piped(command: str, cwd: Optional[str]) -> Optional[Tuple[List[Tuple[List[s
             return None
         out.append((words + list(p.env), p.folder))
     return out, keeps_end
+
+
+def _hides(op: str, target: str) -> bool:
+    """Whether a redirect sends stdout or stderr somewhere Claude Code doesn't see: anything
+    that writes, except one standard stream into the other (2>&1, >&2)."""
+    if op.startswith("<"):
+        return False  # input, heredocs included
+    return not (op.endswith("&") and target in ("1", "2"))
 
 
 def _output(payload: Dict[str, Any]) -> Optional[str]:

@@ -701,6 +701,27 @@ class PipedTest(CaptureCase):
                 self.piped("make test ENV=x 2>&1 | tail", output)
                 self.assertEqual(self.stop(), "", "never a fix")
 
+    def test_output_sent_to_a_file_proves_nothing(self) -> None:
+        # make's error went to the file, so the output shows nothing: never a fix
+        for passed in ("make test ENV=x 2>err.log | tail", "make test ENV=x > build.log 2>&1 | tail",
+                       "make test ENV=x &> build.log | tail", "make test ENV=x 2>/dev/null | tail",
+                       "make test ENV=x 2>&1 | tail > out.txt", "exec 2>log; make test ENV=x | tail",
+                       "{ make test ENV=x; } 2>>err.log | tail", "make test ENV=x 2>&1 >/dev/null | tail"):
+            with self.subTest(passed=passed):
+                self.fresh()
+                self.bash_fail("make test", code=2)
+                self.piped(passed, "")
+                self.assertEqual(self.stop(), "")
+
+    def test_redirects_that_keep_the_output_still_count(self) -> None:
+        for passed in ("make test ENV=x 2>&1 | tail", "make test ENV=x < in.txt 2>&1 | tail -5",
+                       "make test ENV=x 2>&1 | tee build.log | tail", "make test ENV=x >&2 | cat"):
+            with self.subTest(passed=passed):
+                self.fresh()
+                self.bash_fail("make test", code=2)
+                self.piped(passed, "tests ok\n")
+                self.assertIn("advisory lesson", self.stop_reason())
+
     def test_a_make_marker_blocks_the_make_fix(self) -> None:
         self.bash_fail("make test", code=2)
         self.piped("make test ENV=x 2>&1 | tail", "make: *** [test] Error 1\n")
