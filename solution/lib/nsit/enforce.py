@@ -39,8 +39,9 @@ MAX_WATCH = 20          # tool calls watched per session (a paused call never re
 MAX_WRITTEN = 200       # derived records kept
 BUDGET = 900            # characters of context this module adds outside a deny (deliver uses 3000)
 _EDITS = frozenset({"Edit", "Write", "NotebookEdit"})
-_SHELL_WRITERS = frozenset({"tee", "cp", "mv", "rm", "truncate"})
-_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_SHELL_WRITERS = frozenset({"tee", "cp", "mv", "rm", "truncate", "ln"})
+_IN_PLACE = frozenset({"sed", "perl"})
+_REMOVERS = frozenset({"rm", "mv"})  # also refused on a folder that holds the memory folder
 _PATH_VERBS = frozenset({"edit", "change", "touch", "delete"})
 _EMPH = r"(?:\*\*|__|\*|_)?"
 _CLEAR = re.compile(_EMPH + r"(?:never|don't|don’t|do\s+not|must\s+not)" + _EMPH + r"\s+"
@@ -367,7 +368,8 @@ def _in_memory(rel: str) -> bool:
     return fold(rel) == fold(store.MEMORY_REL) or fold(rel).startswith(fold(store.MEMORY_REL) + "/")
 
 
-def _names_memory(root: Path, word: str, folder: Optional[str]) -> bool:
+def _names_memory(root: Path, word: str, folder: Optional[str], above: bool = False) -> bool:
+    """Whether word, as a path, is in the memory folder (above: or a folder holding it)."""
     from . import globs, store
     if not word or globs.SUBSTITUTED in word:
         return False
@@ -378,7 +380,14 @@ def _names_memory(root: Path, word: str, folder: Optional[str]) -> bool:
     else:  # the folder is unknown after a `cd` nsit can't follow
         return store.MEMORY_REL.casefold() in word.casefold()
     rel = globs.rel_path(root, full)
-    return rel is not None and _in_memory(rel)
+    if rel is None:
+        return False
+    if _in_memory(rel):
+        return True
+    if not above:
+        return False
+    fold = (lambda s: s.casefold()) if globs.FOLD_CASE else (lambda s: s)
+    return rel == "." or fold(store.MEMORY_REL).startswith(fold(rel).rstrip("/") + "/")
 
 
 def _sed_in_place(words: Sequence[str]) -> bool:
@@ -387,18 +396,22 @@ def _sed_in_place(words: Sequence[str]) -> bool:
 
 
 def _shell_writes_memory(root: Path, parts: Sequence[Any]) -> bool:
-    """A redirect into the memory folder, or tee, cp, mv, rm, truncate or sed -i naming
-    a path there (D8)."""
+    """A write redirect (any fd) into the memory folder; tee, cp, mv, rm, truncate, ln,
+    sed -i or perl -i naming a path there; dd of= into it; or rm or mv of a folder that
+    holds it (D8)."""
     for part in parts:
-        if any(op in _WRITE_REDIRECTS and _names_memory(root, t, part.folder) for op, t in part.redirects):
+        if any(">" in op and _names_memory(root, t, part.folder) for op, t in part.redirects):
             return True
         words = part.words
         if not words:
             continue
         name = os.path.basename(words[0])
-        if name in _SHELL_WRITERS or (name == "sed" and _sed_in_place(words)):
-            if any(_names_memory(root, w, part.folder) for w in words[1:] if not w.startswith("-")):
+        args = [w for w in words[1:] if not w.startswith("-")]
+        if name in _SHELL_WRITERS or (name in _IN_PLACE and _sed_in_place(words)):
+            if any(_names_memory(root, w, part.folder, above=name in _REMOVERS) for w in args):
                 return True
+        if name == "dd" and any(w.startswith("of=") and _names_memory(root, w[3:], part.folder) for w in args):
+            return True
     return False
 
 
