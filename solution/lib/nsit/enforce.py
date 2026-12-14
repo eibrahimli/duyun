@@ -640,7 +640,8 @@ def _active(root: Path, session: Optional[str], state: Optional[Dict[str, Any]] 
     from . import expiry, store, sweep
     # a rule that may hold a secret is never quoted in a deny or a pause (T11); one not yet
     # checked is still enforced, named by ID only
-    shown, held = sweep.split(root, store.load(root).rules)
+    memory = store.load(root)
+    shown, held = sweep.split(root, memory.rules, hashes=memory.hashes)
     rules = [r for r in shown + [sweep.redact(h) for h in held] if expiry.applies(r, session)]
     return with_written(root, rules, state)
 

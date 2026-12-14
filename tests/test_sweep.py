@@ -137,16 +137,51 @@ class ReportTest(SweepCase):
             self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="next")
             self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "ls"})
 
-    def test_a_value_new_in_env_is_caught_at_the_next_session_start(self) -> None:
-        value = "hunter" + "3" * 10
+    def env_rule(self, value: str) -> None:
         with open(str(self.permanent), "a", encoding="utf-8") as f:
             f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: global\n" % value)
         self.assertIn("Staging login", context(self.start()))  # not a secret yet
+
+    def test_a_value_new_in_env_is_caught_at_the_next_hook(self) -> None:
+        value = "hunter" + "3" * 10
+        self.env_rule(value)
         (self.project / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
-        self.assertEqual(self.stop(), {})  # memory files unchanged: no scan within the session
-        out = self.start()
+        out = self.out("PostToolUse", "post_tool_use_write.json",
+                       tool_input={"file_path": str(self.project / ".env"), "content": "x"})
+        self.assertIn("STAGING_PASS", out["systemMessage"])
+        self.assertIn("R-e5e5e5", context(out))
+        self.assertNotIn(value, json.dumps(out))
+        prompt = self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in")
+        self.assertNotIn(value, json.dumps(prompt))
+
+    def test_a_changed_env_value_is_caught_at_stop(self) -> None:
+        value = "hunter" + "4" * 10
+        (self.project / ".env").write_text("STAGING_PASS=other-value-123\n", encoding="utf-8")
+        self.env_rule(value)
+        (self.project / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        out = self.stop()
         self.assertIn("STAGING_PASS", out["systemMessage"])
         self.assertNotIn(value, json.dumps(out))
+
+    def test_a_new_nested_env_file_waits_for_the_next_session(self) -> None:
+        value = "hunter" + "5" * 10
+        self.env_rule(value)
+        (self.project / "api").mkdir()
+        (self.project / "api" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
+        self.assertEqual(self.stop(), {})  # only the root is listed between sessions
+        out = self.start()
+        self.assertIn("API_PASS", out["systemMessage"])
+        self.assertNotIn(value, json.dumps(out))
+
+    def test_rules_parsed_from_unchecked_bytes_stay_hidden(self) -> None:
+        from nsit import store
+        self.start()
+        checked = self.permanent.read_bytes()
+        self.add_by_hand()
+        memory = store.load(self.project)        # parses the unchecked version
+        self.permanent.write_bytes(checked)       # then the file goes back, before the hash
+        shown = sweep.visible(self.project, memory.rules, hashes=memory.hashes)
+        self.assertEqual([r for r in shown if r.kind == "permanent"], [])
 
     def test_duplicate_id_is_not_offered_nsit_end(self) -> None:
         (self.mem / "temporary.md").write_text(

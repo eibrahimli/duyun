@@ -3,9 +3,10 @@ there, and never rewrite them (D6).
 
 The sweep runs at SessionStart, UserPromptSubmit, Stop and after each Bash call
 (succeeded or failed), so a secret that a `git merge` or `git pull` brings in is caught
-before the next tool call. SessionStart always scans (so a value new in `.env` is
-caught once per session); the other events scan only when a file's bytes differ from
-the last successful scan, so an unchanged project costs three small reads.
+before the next tool call. The other events scan only when a memory file's bytes or a
+`.env` file's metadata changed since the last successful scan. SessionStart walks the
+project for .env files and always scans; later events stat only the .env files it found
+and any at the root, so a new .env in a subfolder waits for the next session.
 
 What Claude may see is decided by ``visible``, which fails closed: a rule is shown or
 enforced only if its file still has the hash of the last successful scan and the rule
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -53,16 +55,19 @@ def withheld(root: Path, state: Optional[Dict[str, Any]] = None) -> Set[str]:
 HELD = "(text held back until nsit's secret check runs)"
 
 
-def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> Tuple[List[Any], List[Any]]:
+def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None,
+          hashes: Optional[Dict[str, str]] = None) -> Tuple[List[Any], List[Any]]:
     """(shown, held): shown are the rules Claude may see; held are rules from a memory
     file changed since its last successful scan, not known to hold a secret, whose text
-    nobody has checked yet. Rules with a hit are in neither. Derived kinds are shown."""
+    nobody has checked yet. Rules with a hit are in neither. Derived kinds are shown.
+    hashes: Memory.hashes of the load the rules came from; without it the files are
+    read again, which a file changed back in between could fool."""
     from . import store
     state = env.read_state(root) if state is None else state
     checked = _record(state).get("checked_hash_by_path")
     checked = checked if isinstance(checked, dict) else {}
     secret = withheld(root, state)
-    current = _hashes(root, store.ACTIVE)
+    current = _hashes(root, store.ACTIVE) if hashes is None else hashes
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
     shown, held = [], []
     for r in rules:
@@ -72,10 +77,11 @@ def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = No
     return shown, held
 
 
-def visible(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> List[Any]:
+def visible(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None,
+            hashes: Optional[Dict[str, str]] = None) -> List[Any]:
     """The rules Claude may see: none with a hit, and none from a memory file that changed
     since its last successful scan."""
-    return split(root, rules, state)[0]
+    return split(root, rules, state, hashes)[0]
 
 
 def redact(rule: Any) -> Any:
@@ -120,6 +126,38 @@ def _read(root: Path, names: Sequence[str]) -> Optional[Dict[str, bytes]]:
 def _hashes(root: Path, names: Sequence[str]) -> Dict[str, str]:
     from . import store
     return {n: store._hash(data) for n, data in (_read(root, names) or {}).items()}
+
+
+def _env_paths(root: Path) -> List[str]:
+    """Every .env file secrets reads, relative to root (the full walk: SessionStart only)."""
+    from . import secrets
+    try:
+        return sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
+    except OSError:
+        return []
+
+
+def _env_hash(root: Path, paths: Sequence[str]) -> str:
+    """A fingerprint of the .env files, from metadata only (never values): the known
+    paths and any .env file at the root, by size, mtime and inode."""
+    from . import secrets
+    names = set(paths)
+    try:
+        with os.scandir(str(root)) as entries:
+            for e in entries:
+                if ((e.name == ".env" or e.name.startswith(".env.")) and not e.name.endswith(secrets.ENV_SKIP_SUFFIXES)
+                        and not e.is_symlink()):
+                    names.add(e.name)
+    except OSError:
+        pass
+    meta = []
+    for rel in sorted(names):
+        try:
+            st = os.lstat(os.path.join(str(root), rel))
+            meta.append((rel, st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            meta.append((rel, None, None, None))
+    return "sha256:" + hashlib.sha256(repr(meta).encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def _scan(root: Path, raw: Dict[str, bytes]) -> Tuple[List[Tuple[str, int, str, Optional[str]]], Set[str]]:
@@ -211,8 +249,11 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return None
     hashes = {n: store._hash(data) for n, data in raw.items()}
     rec = _record(env.read_state(root))
-    if rec.get("checked_hash_by_path") == hashes and not start:
-        return None  # SessionStart always scans: a value new in .env is caught there
+    known = rec.get("env_paths")
+    paths = _env_paths(root) if start or not isinstance(known, list) else [p for p in known if isinstance(p, str)]
+    env_hash = _env_hash(root, paths)
+    if not start and rec.get("checked_hash_by_path") == hashes and rec.get("env_hash") == env_hash:
+        return None  # nothing changed: neither the memory files nor the .env files
     try:
         hits, duplicates = _scan(root, raw)
     except Exception:  # noqa: BLE001 - a failed check is reported, never taken as clean
@@ -221,7 +262,8 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
     ids = sorted({rid for _n, _l, _r, rid in hits if rid})
 
     def change(state: Dict[str, Any]) -> Dict[str, Any]:
-        state[KEY] = {"checked_hash_by_path": hashes, "secret_ids": ids, "hit_count": len(hits)}
+        state[KEY] = {"checked_hash_by_path": hashes, "secret_ids": ids, "hit_count": len(hits),
+                      "env_hash": env_hash, "env_paths": paths}
         return state
     try:
         env.update_state(root, change)
@@ -243,11 +285,11 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
 
 
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
-    return _run(payload, root, start=False) if payload.get("tool_name") == "Bash" else None
+    return _run(payload, root, start=False)  # Bash, or an Edit or Write that may touch .env
 
 
 def on_failure(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
-    return _run(payload, root, start=False) if payload.get("tool_name") == "Bash" else None
+    return _run(payload, root, start=False)
 
 
 def on_stop(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:

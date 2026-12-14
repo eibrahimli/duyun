@@ -359,7 +359,8 @@ def _rules(root: Path, session: Optional[str]) -> Tuple[List[Any], List[str]]:
     the secret sweep lets Claude see (T11)."""
     from . import expiry, store, sweep
     memory = store.load(root)
-    return [r for r in sweep.visible(root, memory.rules) if expiry.applies(r, session)], list(memory.notices)
+    return ([r for r in sweep.visible(root, memory.rules, hashes=memory.hashes) if expiry.applies(r, session)],
+            list(memory.notices))
 
 
 # ---------------------------------------------------------------- SessionStart and prompts
