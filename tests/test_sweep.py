@@ -514,6 +514,29 @@ class QuestionsTest(SweepCase):
         for o in [out] + later:
             self.assertNotIn(value, json.dumps(o))
 
+    def test_nested_env_value_with_state_unsaved_at_session_start(self) -> None:
+        value = "hunter" + "8" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e8e8e8: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        (self.project / "server" / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        real = sweep.env.update_state
+
+        def broken(root, fn, session=None):
+            if session is None:
+                raise OSError("disk full")
+            return real(root, fn, session=session)
+        read = {"file_path": str(self.project / "server" / "app.py")}
+        with mock.patch.object(sweep.env, "update_state", side_effect=broken):
+            out = self.start()
+            later = [self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read),
+                     self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in"),
+                     self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)]
+        self.assertIn("could not save", out["systemMessage"])
+        for o in [out] + later:
+            self.assertNotIn(value, json.dumps(o))
+
     def test_session_rules_stay_separate_while_held(self) -> None:
         a, b = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
         (self.mem / "temporary.md").write_text(

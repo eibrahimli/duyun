@@ -7,9 +7,8 @@ before the next tool call. The other events scan only when a memory file's bytes
 `.env` file's metadata changed since the last successful scan. Each run walks the project
 for .env files (as every secret check does), so a .env created mid-session, in any folder
 secrets reads, is caught at the next prompt, Stop, or Bash, Edit or Write call;
-SessionStart always scans. PreToolUse never walks: ``split`` stats only the .env files the
-last run found and any at the root, so a .env made outside Claude in a subfolder is missed
-by a tool call that comes before the next run.
+SessionStart always scans. ``split`` walks too, reading names and metadata only, never
+values: until a scan of a new or changed .env is saved, its memory files show no rule.
 
 What Claude may see is decided by ``visible``, which fails closed: a rule is shown or
 enforced only if its file still has the hash of the last successful scan and the rule
@@ -73,10 +72,8 @@ def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = No
     secret = withheld(root, state)
     current = _hashes(root, store.ACTIVE) if hashes is None else hashes
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
-    known = rec.get("env_paths")
-    paths = [p for p in known if isinstance(p, str)] if isinstance(known, list) else []
-    if ok and rec.get("env_hash") != _env_hash(root, paths):
-        ok = set()  # a .env file changed since the last scan: any rule may now hold one of its values
+    if ok and rec.get("env_hash") != _env_hash(root, _env_paths(root)):
+        ok = set()  # a .env file is new or changed since the last scan: any rule may now hold one of its values
     shown, held = [], []
     for r in rules:
         if r.id.lower() in secret:
@@ -257,8 +254,7 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return None
     hashes = {n: store._hash(data) for n, data in raw.items()}
     rec = _record(env.read_state(root))
-    paths = _env_paths(root)
-    env_hash = _env_hash(root, paths)
+    env_hash = _env_hash(root, _env_paths(root))
     if not start and rec.get("checked_hash_by_path") == hashes and rec.get("env_hash") == env_hash:
         return None  # nothing changed: neither the memory files nor the .env files
     try:
@@ -270,7 +266,7 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
 
     def change(state: Dict[str, Any]) -> Dict[str, Any]:
         state[KEY] = {"checked_hash_by_path": hashes, "secret_ids": ids, "hit_count": len(hits),
-                      "env_hash": env_hash, "env_paths": paths}
+                      "env_hash": env_hash}
         return state
     try:
         env.update_state(root, change)
