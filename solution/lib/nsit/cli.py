@@ -421,13 +421,30 @@ def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int
     rule = _build(fields, root)
     memory = store.load(root)
     distinct = _distinct(root, opts.get("distinct", []), memory)
-    _screen(root, rule, memory, distinct)
-    stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule))
+    hidden = _hidden(memory)
+    _screen(root, rule, memory, distinct + hidden, dup_ignore=hidden)
+    _hold_session(root, rule)
+    stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule, hidden))
     name = store.TEMPORARY if stored.kind == "temporary" else store.PERMANENT
     _write("nsit: saved %s in %s/%s." % (stored.id, store.MEMORY_REL, name))
     _observe(root, stored)
     _warn_size(root, name)
     return 0
+
+
+def _hidden(memory: store.Memory) -> Tuple[str, ...]:
+    """IDs of other sessions' `until: session` rules: they don't apply here, so a rule
+    like one of them is no duplicate."""
+    session = os.environ.get(expiry.SESSION_VAR)
+    return tuple(r.id for r in memory.rules if not expiry.applies(r, session))
+
+
+def _hold_session(root: Path, rule: store.Rule) -> None:
+    """Make sure this session's file exists before a `session` rule is saved: a rule
+    whose session file is gone counts as ended (T08)."""
+    parsed = expiry.parse_until(rule.until) if rule.until else None
+    if parsed and parsed[0] == "session" and parsed[1]:
+        env.update_state(root, lambda state: None, session=parsed[1])
 
 
 def _observe(root: Path, rule: store.Rule) -> None:
@@ -466,8 +483,11 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         linked = tuple(r.id for r in memory.rules if old.id.lower() in {d.lower() for d in r.distinct})
         # the new rule gets a new ID: carry the old one's pairs, both directions, so they stay distinct
         distinct = tuple(dict.fromkeys(old.distinct + linked + _distinct(root, opts.get("distinct", []), memory)))
-        _screen(root, rule, memory, (old.id,) + distinct, dup_ignore=(old.id,))
-        stored = store.replace(root, old.id, rule._replace(distinct=distinct), check=_recheck(rule, (old.id,)))
+        hidden = _hidden(memory)
+        _screen(root, rule, memory, (old.id,) + distinct + hidden, dup_ignore=(old.id,) + hidden)
+        _hold_session(root, rule)
+        stored = store.replace(root, old.id, rule._replace(distinct=distinct),
+                               check=_recheck(rule, (old.id,) + hidden))
         _observe(root, stored)
         expiry.forget(root, old.id)
         _write("nsit: replaced %s with %s; the old rule is in %s/%s." % (old.id, stored.id, store.MEMORY_REL,
