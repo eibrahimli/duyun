@@ -778,6 +778,12 @@ class StagingEditedFiles(DeliverCase):
         self.failed("git add . && git commit -m x")
         self.assertTrue(self.paused("git commit -m x"))
 
+    def test_piped_lint_is_not_credited_and_the_reason_says_so(self) -> None:
+        self.edited("src/a.ts")
+        self.ran("make lint 2>&1 | tail -20")
+        reason = self.reason(self.bash("git commit -m x", agent_id="a-pipe"))
+        self.assertIn("not piped", reason)
+
     def test_state_keeps_no_path(self) -> None:
         state = (self.project / ".claude" / "project-memory" / ".state")
         text = "".join(p.read_text(encoding="utf-8") for p in state.glob("*.json"))

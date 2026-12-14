@@ -71,7 +71,7 @@ def _cite(rule: Any) -> str:
 def _satisfy(rule: Any) -> List[str]:
     out = []
     if rule.requires:
-        out.append("run %s after the last edit, first" % ", ".join(_code(r) for r in rule.requires))
+        out.append("run %s after the last edit, first, not piped" % ", ".join(_code(r) for r in rule.requires))
     if rule.forbid.commands:
         out.append("don't run %s" % ", ".join(_code(c) for c in rule.forbid.commands))
     if rule.forbid.paths:
@@ -586,7 +586,8 @@ def _breaking(root: Path, rule: Any, tool: str, target: Optional[str], parts: Se
                 if globs.match_command(req, part):
                     continue  # the required command itself
                 if not _requires_met(root, req, i, parts, track):
-                    text = "run %s first: it hasn't succeeded since the last edit" % _code(req)
+                    text = ("run %s first: it hasn't succeeded since the last edit (run it alone or "
+                            "before `&&`, not piped: a pipe hides whether it succeeded)" % _code(req))
                     if text not in out:
                         out.append(text)
     return out
