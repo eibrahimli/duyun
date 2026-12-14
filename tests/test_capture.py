@@ -317,6 +317,8 @@ FIXES = [
     ("pytest", "python -m pytest"),
     ("cd web && npm run lint", "cd web && yarn lint"),
     ("npm test", "cd . && pnpm test 2>&1"),
+    ("make test", "ENV=test make test"),          # T12: an assignment before the command
+    ("make test", "cd . && ENV=test make test"),
 ]
 NOT_FIXES = [
     ("npm test", "npm --version"),
@@ -325,7 +327,8 @@ NOT_FIXES = [
     ("npm test", "pnpm test --help"),
     ("npm test", "cargo test"),
     ("pytest -x", "pytest -q"),
-    ("make build A=1", "make build A=2"),  # same shape: can't tell it from a rerun without keeping arguments
+    ("make build A=1", "make build A=2"),
+    ("A=1 make build", "A=2 make build"),  # same shape: can't tell it from a rerun without keeping arguments
     ("npm test", "npm test -- -t login"),   # a narrower run
     ("cargo test", "cargo test auth"),
     ("npm test", "pnpm test auth"),

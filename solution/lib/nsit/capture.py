@@ -142,7 +142,8 @@ def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str]
     """(words, folder) of the commands that do the job, or None when the command's exit
     status doesn't prove each one's: only commands joined by ``&&`` count, with no ``||``,
     ``;``, pipe, background ``&``, ``!``, if/while or ``$( )``. cd, echo and the like are
-    left out. The folder is None where a cd made it unknown."""
+    left out. The folder is None where a cd made it unknown. Assignments before a command
+    come after its words (``ENV=test make test`` as ``make test ENV=test``)."""
     from . import globs
     parts = globs.command_parts(command, cwd)
     shell = _shell_text(command)
@@ -158,7 +159,7 @@ def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str]
         if words[0] == "eval" or (words[0] in globs.SHELLS and any(
                 w.startswith("-") and "c" in w[1:] for w in words[1:2])):
             continue  # the script it runs is parsed as its own parts
-        out.append((words, p.folder))
+        out.append((words + list(p.env), p.folder))
     return out
 
 
@@ -187,7 +188,7 @@ def _piped(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str], O
         if words[0] == "eval" or (words[0] in globs.SHELLS and any(
                 w.startswith("-") and "c" in w[1:] for w in words[1:2])):
             return None
-        out.append((words, p.folder))
+        out.append((words + list(p.env), p.folder))
     return out
 
 
