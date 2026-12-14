@@ -147,7 +147,16 @@ def _read_lines(root: Path, rel: str) -> Optional[List[str]]:
     raw = env.read_nofollow(real)
     if raw is None:
         return None
-    return raw.decode("utf-8", "replace").splitlines()[:MAX_LINES]
+    return split_lines(raw.decode("utf-8", "replace"))[:MAX_LINES]
+
+
+def split_lines(text: str) -> List[str]:
+    """Lines as git and editors number them: split on \\n only (a trailing \\r dropped),
+    unlike str.splitlines, which also splits on form feeds and U+2028."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def instruction_line(root: Union[str, Path], rel: str, lineno: int) -> Optional[str]:

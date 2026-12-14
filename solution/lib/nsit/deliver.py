@@ -31,6 +31,7 @@ if TYPE_CHECKING:  # globs and store load only where used
 MAIN = "main"            # shown-rules key of the main agent (subagents: "a-" + hash)
 START_BUDGET = 6000      # characters of SessionStart context this module uses (limit 8000)
 BUDGET = 3000            # in other hooks (limit 4000)
+PROMPT_ROOM = 3600       # all of this module's prompt context, stale notices on resume included (limit 4000)
 MAX_PROMPT = 20000       # characters of a prompt looked at
 MAX_PROMPT_PATHS = 100   # path-like words of a prompt resolved
 MAX_ARGS = 50            # path arguments of one command resolved
@@ -183,7 +184,7 @@ _ESCAPED_SPACE = "\x00"
 
 def _prompt_words(root: Path, text: str) -> List[str]:
     """Words of a prompt that may name a path: quoted or backticked spans whole, the rest
-    split on spaces and brackets (so ``[x](api/x.ts)`` gives ``api/x.ts``), with ``\ ``
+    split on spaces and brackets (so ``[x](api/x.ts)`` gives ``api/x.ts``), with ``\\ ``
     kept as a space, a leading ``@`` dropped and the project folder taken off absolute
     paths first (it may hold spaces)."""
     base = str(root).rstrip("/") + "/"
@@ -487,7 +488,18 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     items = _update(root, session, change)
     if pending and items is not None:
         _clear_stopped(root, stopped)
+        items = items + _stale_resume(root, session, PROMPT_ROOM - sum(len(x) + 2 for x in items))
     return {"context": "\n\n".join(items)} if items else None
+
+
+def _stale_resume(root: Path, session: str, budget: int) -> List[str]:
+    """Stale-reference notices SessionStart gave on resume, repeated once (V4, T10)."""
+    try:
+        from . import stale
+        text = stale.resume_notice(root, session, min(budget, stale.BUDGET))
+    except Exception:  # a failed check never costs the rules already found
+        return []
+    return [text] if text else []
 
 
 # ---------------------------------------------------------------- tools
