@@ -642,7 +642,9 @@ def _active(root: Path, session: Optional[str], state: Optional[Dict[str, Any]] 
     # checked is still enforced, named by ID only
     memory = store.load(root)
     shown, held = sweep.split(root, memory.rules, hashes=memory.hashes)
-    rules = [r for r in shown + [sweep.redact(h) for h in held] if expiry.applies(r, session)]
+    # which session a rule belongs to is decided before redact drops its until line
+    rules = [r for r in shown if expiry.applies(r, session)] + [
+        sweep.redact(h) for h in held if expiry.applies(h, session)]
     return with_written(root, rules, state)
 
 

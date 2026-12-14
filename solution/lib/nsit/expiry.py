@@ -516,9 +516,11 @@ def _evidence_hash(evidence: str) -> str:
 
 
 def _save(root: Path, ours: Dict[str, Dict[str, Any]], ended: Sequence[str] = ()) -> None:
-    """Merge this check's observations into state.json, and forget ended rules."""
+    """Merge this check's observations into state.json, and forget ended rules. A branch
+    name that holds a secret, or can't be checked, is not kept."""
     if not ours and not ended:
         return
+    ours = _without_secret_branches(root, ours)
 
     def fn(state: Dict[str, Any]) -> Dict[str, Any]:
         rec = state.get(KEY) if isinstance(state.get(KEY), dict) else {}
@@ -552,6 +554,22 @@ def _save(root: Path, ours: Dict[str, Dict[str, Any]], ended: Sequence[str] = ()
         env.update_state(root, fn)
     except (env.Unsafe, ValueError, OSError, RuntimeError):
         pass  # observations are best effort: the next check looks again
+
+
+def _without_secret_branches(root: Path, ours: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    from . import secrets
+    names = sorted({n for mine in ours.values() for key in (TIPS, OUTSIDE) for n in _commit_map(mine.get(key))})
+    if not names or secrets.check(names, root).status == secrets.CLEAN:
+        return ours
+    bad = {n for n in names if secrets.check([n], root).status != secrets.CLEAN}
+    out = {}  # type: Dict[str, Dict[str, Any]]
+    for rid, mine in ours.items():
+        mine = dict(mine)
+        for key in (TIPS, OUTSIDE):
+            if isinstance(mine.get(key), dict):
+                mine[key] = {n: c for n, c in mine[key].items() if n not in bad}
+        out[rid] = mine
+    return out
 
 
 def _kept(state: Dict[str, Any], rid: str, evidence: str) -> bool:
@@ -671,16 +689,29 @@ def _until_text(rule: Any) -> str:
     return " ".join(rule.until.split())
 
 
+def _quotable(root: Path, pairs: Sequence[Tuple[Any, str]]) -> Set[str]:
+    """IDs whose until text and evidence may be quoted: not known to hold a secret
+    (the sweep's last result) and passing the secret check now (T11)."""
+    from . import secrets, sweep
+    known = sweep.withheld(root)
+    pairs = [(r, ev) for r, ev in pairs if r.id.lower() not in known]
+
+    def texts(r: Any, ev: str) -> List[str]:
+        return [r.until or "", ev or ""]
+    if secrets.check([t for r, ev in pairs for t in texts(r, ev)], root).status == secrets.CLEAN:
+        return {r.id for r, _ in pairs}
+    return {r.id for r, ev in pairs if secrets.check(texts(r, ev), root).status == secrets.CLEAN}
+
+
 def _report(root: Path, session: Optional[str], ended: Sequence[Tuple[Any, str]],
             partial: Sequence[Tuple[Any, str]], budget: int) -> Optional[Dict[str, Any]]:
     """Context for Claude within budget characters, and a notice for the user. Each
     partial-evidence notice comes once per session: only those shown are marked, so one
     cut for space comes at a later check."""
-    from . import sweep
     context = []  # type: List[str]
     used = 0
     # a rule that may hold a secret is named by ID only (T11)
-    shown = {r.id for r in sweep.visible(root, [r for r, _ in list(ended) + list(partial)])}
+    shown = _quotable(root, list(ended) + list(partial))
 
     def _until_text(rule: Any) -> str:
         return " ".join(rule.until.split()) if rule.id in shown else "withheld"

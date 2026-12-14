@@ -469,6 +469,70 @@ class SecondReviewTest(SweepCase):
         self.assertNotIn("Tr0ub4dor", json.dumps(out))
 
 
+class QuestionsTest(SweepCase):
+    def test_env_value_with_state_unsaved_at_session_start(self) -> None:
+        value = "hunter" + "6" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e6e6e6: Staging login\n- why: uses %s\n- scope: global\n" % value)
+        self.start()
+        (self.project / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        real = sweep.env.update_state
+
+        def broken(root, fn, session=None):
+            if session is None:
+                raise OSError("disk full")
+            return real(root, fn, session=session)
+        with mock.patch.object(sweep.env, "update_state", side_effect=broken):
+            out = self.start()
+            later = [self.pre("ls"), self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in")]
+        self.assertIn("could not save", out["systemMessage"])
+        for o in [out] + later:
+            self.assertNotIn(value, json.dumps(o))
+
+    def test_session_rules_stay_separate_while_held(self) -> None:
+        a, b = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n## R-5e5a00: No deploy in session A\n- why: demo\n- scope: global\n"
+            "- forbid: commands `make deploy`\n- enforce: block\n- until: session %s\n" % a, encoding="utf-8")
+        for sid in (a, b):
+            self.out("SessionStart", "session_start_startup.json", session_id=sid)
+        with open(str(self.mem / "temporary.md"), "a", encoding="utf-8") as f:
+            f.write("\n<!-- a note by hand -->\n")
+
+        def deploy(sid: str) -> str:
+            out = self.out("PreToolUse", "pre_tool_use_bash.json", session_id=sid,
+                           tool_input={"command": "make deploy"})
+            return out.get("hookSpecificOutput", {}).get("permissionDecision", "")
+        self.assertEqual(deploy(b), "")
+        self.assertEqual(deploy(a), "deny")
+
+    def test_rule_that_expires_in_the_same_hook_is_not_reported(self) -> None:
+        self.init_repo()
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n## R-0e0e0e: Use the temp key\n- why: key %s\n- scope: global\n"
+            "- until: date 2020-01-01\n" % fake_secret(), encoding="utf-8")
+        out = self.start()
+        self.assertNotIn("temporary.md:", out.get("systemMessage", ""))
+        self.assertNotIn("editing the file", json.dumps(out))
+        self.assertIn("R-0e0e0e", json.dumps(out))  # its ending is still announced, by ID
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertNotIn(fake_secret(), (self.mem / "history.md").read_text(encoding="utf-8"))
+        self.assertNotIn(fake_secret(), self.state_bytes().decode("utf-8", "replace"))
+
+    def test_branch_name_holding_a_secret_is_not_saved(self) -> None:
+        self.init_repo()
+        branch = "feat-" + fake_secret()
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n## R-0f0f0f: Freeze checkout\n- why: redesign\n- scope: global\n"
+            "- until: merged `%s` -> main\n" % branch, encoding="utf-8")
+        self.git("switch", "-q", "-c", branch)
+        self.git("commit", "-q", "--allow-empty", "-m", "work")
+        self.git("switch", "-q", "main")
+        out = self.start()
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertNotIn(fake_secret(), self.state_bytes().decode("utf-8", "replace"))
+
+
 class HookRunTest(SweepCase):
     def test_real_hook_process(self) -> None:
         self.add_by_hand()

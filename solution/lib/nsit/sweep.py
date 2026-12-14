@@ -64,11 +64,16 @@ def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = No
     read again, which a file changed back in between could fool."""
     from . import store
     state = env.read_state(root) if state is None else state
-    checked = _record(state).get("checked_hash_by_path")
+    rec = _record(state)
+    checked = rec.get("checked_hash_by_path")
     checked = checked if isinstance(checked, dict) else {}
     secret = withheld(root, state)
     current = _hashes(root, store.ACTIVE) if hashes is None else hashes
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
+    known = rec.get("env_paths")
+    paths = [p for p in known if isinstance(p, str)] if isinstance(known, list) else []
+    if ok and rec.get("env_hash") != _env_hash(root, paths):
+        ok = set()  # a .env file changed since the last scan: any rule may now hold one of its values
     shown, held = [], []
     for r in rules:
         if r.id.lower() in secret:
