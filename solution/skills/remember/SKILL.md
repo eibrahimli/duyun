@@ -1,7 +1,7 @@
 ---
 name: remember
 description: Use when the user states a decision, convention or correction for this project ("from now on", "always", "never", "don't", "we decided", "no, use…", "that's wrong"), when a different command fixed a failed one (a lesson), when a rule should end, or when a written project rule was broken. Records the rule with the nsit CLI so it comes back where it applies.
-allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *)
+allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *), Bash(nsit keep *)
 ---
 
 # Record a project rule
@@ -10,7 +10,7 @@ allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *)
 
 - **Decision or correction:** the user says how things are done here from now on, or corrects you.
 - **Lesson:** a command failed and a different command did the same job (`npm test` failed, `pnpm test` passed).
-- **Ending:** a rule no longer applies. Ask the user first, then `nsit end ID --reason "..."`.
+- **Ending:** a rule no longer applies. Ask the user first, then `nsit end ID --reason "..."`. When nsit says a temporary rule "may be over", ask the user: end it with their OK, or run `nsit keep ID` to silence the notice until the evidence changes.
 - **Broken written rule:** a CLAUDE.md line was ignored; record it so it can be enforced (`nsit adopt FILE:LINE` once available).
 
 One-off instructions for the current task are not rules: skip them.
@@ -22,7 +22,7 @@ One-off instructions for the current task are not rules: skip them.
 - `by:` only if the user names who decided ("Jane decided"); otherwise leave it out and nsit fills it in.
 - Scope, as narrow as it really is: `path:` globs (`src/**/*.ts`), `command:` globs (`npm *`) and 2–4 `keyword:` lines (words the user would type when it matters). `global: yes` only for rules that apply everywhere.
 - `forbid_path:` / `forbid_command:` only for a clear action the rule rules out. `requires:` only for a command that must succeed after edits and before a `command:` in scope (`make test` before `git push`).
-- `until:` for a rule that ends: `merged <branch> -> <target>`, `exists <path>`, `missing <path>`, `date YYYY-MM-DD` or `session`.
+- `until:` for a rule that ends: `merged <branch> -> <target>` (a branch glob such as `feature/*`; leave out `-> <target>` for the default branch), `exists <path>` or `missing <path>` (committed or staged), `date YYYY-MM-DD` (ends the day after), `session` (this session only, until it ends or `/clear`) or `manual`. nsit fills in the target's commit and ends the rule itself once the evidence is clear.
 - **Lesson:** the failing executable and its subcommand only (`npm test`, `make build`) as `command:` and `forbid_command:`, plus `enforce: advisory`. Never copy other arguments: they may hold a password. If one mattered, describe it in words in `why:`. A glob without `*` matches only that exact command, not the fixed one. It reminds once and never blocks.
 - Secrets: never write a secret value anywhere, private files included. Name the `.env` key that holds it instead ("the token in `.env` key `DEPLOY_TOKEN`"). Don't open or list `.env` to find the key: ask the user which key to name.
 
