@@ -647,6 +647,9 @@ class ReviewFindingsTest(EnforceCase):
                                    forbid="commands `npm install`", enforce="block",
                                    until="merged `feature` -> `main`"))
         self.start()
+        from nsit import expiry
+        with mock.patch.object(expiry, "evaluate", return_value=expiry.Outcome(expiry.ACTIVE, None)):
+            self.assertEqual(decision(self.pre("npm install")), "deny")  # blocked once: shown, so no pause later
 
     def test_an_unclear_recheck_reminds_instead_of_blocking(self) -> None:
         from nsit import expiry

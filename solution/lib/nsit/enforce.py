@@ -495,17 +495,36 @@ def _ref_exists(root: Path, ref: str) -> bool:
     return os.path.lexists(os.path.join(str(root), ref))
 
 
+def _recheck(root: Path, rule: Any, session: str) -> Optional[Tuple[str, str]]:
+    """Live expiry recheck (git allowed). None only when the rule is clearly still
+    active; an expired rule is ended; anything unclear, or a failure, means remind."""
+    import time
+    from . import expiry
+    try:
+        state = env.read_state(root)
+        git = expiry._Git(Path(root), time.monotonic() + expiry.BUDGET)
+        outcome = expiry.evaluate(root, rule, state, session=session, git=git)
+        if outcome.status == expiry.ACTIVE:
+            mine = expiry._obs_of(state, rule.id)
+            expiry._save(root, {rule.id: mine} if mine else {})
+            return None
+        if outcome.status == expiry.EXPIRED:
+            evidence = outcome.evidence or "its until condition is met"
+            if expiry._end(root, rule, evidence):
+                expiry._save(root, {}, [rule.id])
+                return ("expired", evidence)
+            return ("remind", "it has expired, but nsit couldn't move it to history yet")
+    except Exception:  # noqa: BLE001 - the recheck failed: remind
+        return ("remind", "its end condition couldn't be rechecked")
+    return ("remind", "its end condition may be met; nsit can't tell for sure")
+
+
 def _still_applies(root: Path, rule: Any, session: str) -> Optional[Tuple[str, str]]:
     """None when a block may go ahead; else ("expired", evidence) or ("remind", why not)."""
-    from . import expiry
     if rule.until:
-        try:
-            ended, _ = expiry.check(root, session, ids=[rule.id])
-        except Exception:  # noqa: BLE001 - the recheck failed: remind
-            return ("remind", "its end condition couldn't be rechecked")
-        for r, evidence in ended:
-            if _same(r.id, rule.id):
-                return ("expired", evidence or "its until condition is met")
+        why_not = _recheck(root, rule, session)
+        if why_not is not None:
+            return why_not
     if rule.source and not line_present(root, rule.source):
         return ("remind", "its line %s changed or is gone; `nsit adopt` the new line if it still holds"
                 % rule.source.split(" #", 1)[0])
