@@ -668,7 +668,7 @@ class ReviewFindingsTest(EnforceCase):
     def test_ask_through_wrappers(self) -> None:
         for command in ("timeout 5 nsit end R-1 --reason y", "nice nsit allow R-1", "nice -n 5 nsit allow R-1",
                         "echo R-1 | xargs nsit allow", "xargs -n 1 nsit allow < ids", "nohup nsit end R-1 --reason y",
-                        "env NSIT_X=1 nsit allow R-1", "stdbuf -oL nsit end R-1 --reason y"):
+                        "env NSIT_X=1 nsit allow R-1", "timeout -s KILL 5 nsit end R-1 --reason y", "stdbuf -oL nsit end R-1 --reason y"):
             with self.subTest(command=command):
                 self.assertEqual(decision(self.pre(command)), "ask")
 

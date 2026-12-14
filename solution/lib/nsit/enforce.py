@@ -50,6 +50,10 @@ _CLEAR = re.compile(_EMPH + r"(?:never|don't|don’t|do\s+not|must\s+not)" + _EM
 _CONDITION = re.compile(r"\b(?:unless|except|without|only|when|if|before|after)\b", re.I)
 _SOURCE = re.compile(r"(.+):([1-9][0-9]{0,8}) #([0-9a-f]{6,64})\Z")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?\Z")
+# programs that run the command after them, and the option values they take
+_WRAPPERS = frozenset({"timeout", "nice", "xargs", "nohup", "env", "command", "exec", "sudo", "doas", "time",
+                       "stdbuf", "ionice", "caffeinate", "chronic", "unbuffer", "setsid", "taskpolicy"})
+_WRAPPER_ARG = re.compile(r"[0-9.]+[smhd]?\Z|(?:SIG)?[A-Z]{2,8}\Z|[A-Za-z_][A-Za-z0-9_]*=.*\Z|\{\}\Z")
 _UNPARSED_NSIT = re.compile(r"(?:\bnsit\b|\bcli\.py\b)[^\n]*\b(end|replace|allow)\b")
 _ASK = {
     "end": "ends a project rule (it moves to history)",
@@ -417,14 +421,20 @@ def _shell_writes_memory(root: Path, parts: Sequence[Any]) -> bool:
 
 def nsit_subcommand(words: Sequence[str]) -> Optional[str]:
     """The nsit subcommand a parsed command runs, however nsit is called: bare, by path,
-    or as `python3 … cli.py`, `python3 … bin/nsit` or `python3 -m nsit.cli`."""
-    if not words:
-        return None
-    name = os.path.basename(words[0])
-    rest = list(words[1:])
-    if name != "nsit":
-        if not _PYTHON.match(name):
+    as `python3 … cli.py`, `python3 … bin/nsit` or `python3 -m nsit.cli`, and behind
+    wrappers such as timeout, nice, xargs or stdbuf."""
+    words = list(words)
+    k = 0
+    while k < len(words) and not _calls_nsit(words[k]):
+        w = words[k]
+        if not (os.path.basename(w) in _WRAPPERS or w.startswith("-") or _WRAPPER_ARG.match(w)):
             return None
+        k += 1
+    if k >= len(words):
+        return None
+    name = os.path.basename(words[k])
+    rest = words[k + 1:]
+    if name != "nsit":
         i = 0
         while i < len(rest) and rest[i].startswith("-") and rest[i] != "-m":
             i += 2 if rest[i] in ("-W", "-X", "-c") else 1
@@ -437,6 +447,11 @@ def nsit_subcommand(words: Sequence[str]) -> Optional[str]:
         else:
             return None
     return next((w for w in rest if not w.startswith("-")), None)
+
+
+def _calls_nsit(word: str) -> bool:
+    name = os.path.basename(word)
+    return name == "nsit" or bool(_PYTHON.match(name))
 
 
 def _ask_reason(subs: Iterable[str]) -> Optional[str]:
