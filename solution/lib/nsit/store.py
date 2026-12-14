@@ -940,6 +940,24 @@ def end(root: Union[str, Path], rule_id: str, reason: str, by: str, evidence: Op
     _write(root, planner)
 
 
+def note(root: Union[str, Path], rule_id: str, text: str, now: Optional[float] = None) -> None:
+    """Append a dated note about rule_id to history (an exception used, D10), changing
+    nothing else. Its heading names the rule after other words, so it never reads as
+    the rule's own block. Raises Refused (nothing written)."""
+    _valid_id(rule_id)
+
+    def planner(view: _View, root: Path) -> _Plan:
+        nl = _nl(view.text[HISTORY])
+        entry = "## Exception for %s%s- used: %s · %s%s" % (rule_id, nl, _date(now), _one_line(text), nl)
+        verdict = _check([entry], root)
+        if verdict.status != secrets.CLEAN:
+            raise Refused("nsit: the history note was not saved, because it contains a secret (%s)."
+                          % ", ".join(verdict.reasons), status="secret")
+        return _Plan(rule_id, None, [(HISTORY, _append(view.text[HISTORY], entry, HISTORY))], None)
+
+    _write(root, planner)
+
+
 def set_field(root: Union[str, Path], rule_id: str, key: str, value: Any) -> Rule:
     """Set one `- key: value` line of a rule, keeping every other line as written.
     value is text, a list (requires, refs, distinct), or a Scope (scope, forbid).

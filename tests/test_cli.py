@@ -446,9 +446,11 @@ class EndListVersionTests(CliCase):
     def test_version(self) -> None:
         self.assertRegex(self.ok(self.nsit("--version")), r"\Ansit \d+\.\d+\.\d+\n\Z")
 
-    def test_later_subcommands_are_usage_errors(self) -> None:
-        for sub in ("adopt", "allow", "breach"):  # keep arrived in T08
-            self.assertEqual(self.nsit(sub, "R-abcdef").returncode, 2)
+    def test_t09_subcommands_are_available(self) -> None:
+        for sub in ("adopt", "allow", "breach"):  # arrived in T09 (keep in T08)
+            proc = self.nsit(sub, "R-abcdef")
+            self.assertNotIn(b"not available", proc.stderr)
+            self.assertIn(proc.returncode, (1, 2))
 
     def test_works_from_a_subfolder(self) -> None:
         os.environ.pop("CLAUDE_PROJECT_DIR")

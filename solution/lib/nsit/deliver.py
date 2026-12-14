@@ -563,6 +563,8 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
     if session is None or not isinstance(tool, str) or (tool != "Read" and tool not in _TOOLS):
         return None
     rules, _ = _rules(root, session)
+    from . import enforce
+    rules = enforce.with_written(root, rules)  # derived written rules pause too (T09)
     if not rules:
         return None
     target = None  # type: Optional[str]

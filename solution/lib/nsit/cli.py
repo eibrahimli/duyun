@@ -4,6 +4,9 @@
     nsit replace ID|FILE:LINE [--distinct ...]...  rule on stdin; needs the user's approval
     nsit end ID --reason TEXT                      needs the user's approval
     nsit keep ID                                   silence a temporary rule's "may be over" notice
+    nsit adopt ID|FILE:LINE                        forbid or requires on stdin: give a rule a breaking action
+    nsit breach ID                                 the user says the rule was broken: it blocks from now on
+    nsit allow ID                                  one exception, this session; needs the user's approval
     nsit list | similar TEXT | --version
 
 stdin holds ``key: value`` lines, one list item per repeated key (O3), or a JSON object
@@ -20,7 +23,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
-from . import __version__, env, expiry, globs, secrets, similar, store
+from . import __version__, enforce, env, expiry, globs, secrets, similar, store
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,8 +37,9 @@ REPEATED = ("path", "command", "keyword", "forbid_path", "forbid_command", "requ
 KEYS = frozenset(SINGLE + REPEATED)
 WARN_LINES = 150
 USAGE = ("usage: nsit add [--distinct ID|FILE:LINE]... | replace ID|FILE:LINE [--distinct ...]... "
-         "| end ID --reason TEXT | keep ID | list | similar TEXT | --version")
-LATER = frozenset({"adopt", "allow", "breach"})
+         "| end ID --reason TEXT | keep ID | adopt ID|FILE:LINE | breach ID | allow ID | list | similar TEXT "
+         "| --version")
+ADOPT_KEYS = frozenset({"forbid_path", "forbid_command", "requires", "command"})
 
 _KEY_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*:(.*)\Z", re.S)
 _CTRL = re.compile(r"[\x00-\x1f\x7f  ]")
@@ -539,6 +543,13 @@ def _cmd_end(root: Path, args: Sequence[str]) -> int:
         raise Usage("nsit: --reason must say why the rule ends.")
     if len(reason) > LIMITS["reason"]:
         raise Refuse("nsit: the reason is longer than %d characters; nothing was changed." % LIMITS["reason"])
+    found = enforce.written_record(root, pos[0])
+    if found is not None:
+        if found[1].get("ended") is True or not enforce.end_written(root, pos[0]):
+            raise Refuse("nsit: %s has already ended; nothing was changed." % pos[0])
+        source = _withhold(root, [found[1]["source"].split(" #", 1)[0]])[0]
+        _write("nsit: %s no longer enforces %s; the instruction line itself is unchanged." % (pos[0], source))
+        return 0
     store.end(root, pos[0], reason, _git_name(root))
     expiry.forget(root, pos[0])
     _write("nsit: ended %s; it is in %s/%s." % (pos[0], store.MEMORY_REL, store.HISTORY))
@@ -554,6 +565,143 @@ def _cmd_keep(root: Path, args: Sequence[str]) -> int:
     if not rule.until or not expiry.keep(root, rule):
         raise Refuse("nsit: rule %s has no \"may be over\" notice to silence now; nothing was changed." % rule.id)
     _write("nsit: the notice for %s is silenced until its evidence changes." % rule.id)
+    return 0
+
+
+def _session_rule(root: Path, rule_id: str) -> Optional[store.Rule]:
+    """The active rule rule_id as enforcement sees it in this session: memory rules
+    (with a forbid derived from their title) and derived instruction-line rules."""
+    session = os.environ.get(expiry.SESSION_VAR)
+    rules = [r for r in store.load(root).rules if expiry.applies(r, session)]
+    return next((r for r in enforce.with_written(root, rules) if r.id.lower() == rule_id.lower()), None)
+
+
+def _enforceable(root: Path, args: Sequence[str], usage: str) -> store.Rule:
+    if len(args) != 1 or not _RULE_ID.match(args[0]):
+        raise Usage(usage)
+    rule = _session_rule(root, args[0])
+    if rule is None:
+        raise Refuse("nsit: there is no active rule %s (check `nsit list`); nothing was changed." % args[0])
+    if rule.enforce == "advisory":
+        raise Refuse("nsit: %s is a lesson: it reminds and never blocks. Nothing was changed." % rule.id)
+    if not (rule.forbid.paths or rule.forbid.commands or rule.requires):
+        raise Refuse("nsit: %s has no action nsit can check. First `nsit adopt %s` with `forbid_command:`, "
+                     "`forbid_path:` or `requires:` lines on stdin. Nothing was changed." % (rule.id, rule.id))
+    return rule
+
+
+def _cmd_breach(root: Path, args: Sequence[str]) -> int:
+    rule = _enforceable(root, args, "usage: nsit breach ID")
+    if rule.enforce == "block":
+        _write("nsit: %s already blocks its breaking actions; nothing was changed." % rule.id)
+        return 0
+    if not enforce.confirm(root, rule.id):
+        raise Refuse("nsit: the violation of %s could not be recorded; nothing was changed." % rule.id)
+    _write("nsit: recorded the violation of %s: from now on nsit blocks its breaking actions. Only the user can "
+           "approve one exception (`nsit allow %s`)." % (rule.id, rule.id))
+    return 0
+
+
+def _cmd_allow(root: Path, args: Sequence[str]) -> int:
+    rule = _enforceable(root, args, "usage: nsit allow ID")
+    session = os.environ.get(expiry.SESSION_VAR, "")
+    if not env._SESSION_ID.match(session):
+        raise Refuse("nsit: `nsit allow` works only inside a Claude Code session, which tells nsit its ID; "
+                     "nothing was changed.")
+    enforce.allow(root, session, rule.id)
+    _write("nsit: one exception approved for %s: the next action it would block or pause goes through, in this "
+           "session only. History records it when it is used." % rule.id)
+    return 0
+
+
+def _cmd_adopt(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int:
+    if len(args) != 1:
+        raise Usage("usage: nsit adopt ID|FILE:LINE  (stdin: forbid_command, forbid_path, requires, command)")
+    target = args[0]
+    if not _RULE_ID.match(target) and not _FILE_LINE.match(target):
+        raise Usage("nsit: adopt takes a rule ID or FILE:LINE.")
+    fields = _parse_input(_stdin(stdin))
+    if set(fields) - ADOPT_KEYS:
+        raise Usage("nsit: adopt takes only %s lines." % ", ".join(sorted(ADOPT_KEYS)))
+    forbid = store.Scope(False, _patterns(fields, "forbid_path", "path"),
+                         _patterns(fields, "forbid_command", "command"))
+    requires = _patterns(fields, "requires", "command")
+    commands = _patterns(fields, "command", "command")
+    if not (forbid.paths or forbid.commands or requires):
+        raise Usage("nsit: adopt needs `forbid_command:`, `forbid_path:` or `requires:` lines on stdin.")
+    if _RULE_ID.match(target):
+        return _adopt_rule(root, target, forbid, requires, commands)
+    return _adopt_line(root, target, forbid, requires, commands)
+
+
+def _merged(a: Sequence[str], b: Sequence[str]) -> Tuple[str, ...]:
+    return tuple(dict.fromkeys(tuple(a) + tuple(b)))
+
+
+def _adopt_rule(root: Path, rule_id: str, forbid: store.Scope, requires: Tuple[str, ...],
+                commands: Tuple[str, ...]) -> int:
+    if enforce.written_record(root, rule_id) is not None:
+        raise Refuse("nsit: %s is a written rule nsit already enforces; nothing was changed." % rule_id)
+    session = os.environ.get(expiry.SESSION_VAR)
+    rule = next((r for r in store.load(root).rules if r.id.lower() == rule_id.lower() and expiry.applies(r, session)),
+                None)
+    if rule is None:
+        raise Refuse("nsit: there is no active rule %s (check `nsit list`); nothing was changed." % rule_id)
+    if rule.enforce == "advisory":
+        raise Refuse("nsit: %s is a lesson: it reminds and never blocks. Nothing was changed." % rule.id)
+    if commands:
+        raise Refuse("nsit: `command:` lines are for FILE:LINE. To change a rule's scope, ask the user before "
+                     "`nsit replace %s`. Nothing was changed." % rule.id)
+    if requires and not rule.scope.commands:
+        raise Refuse("nsit: `requires` needs the commands it must come before, and %s has no `commands` scope. "
+                     "Ask the user before `nsit replace %s`. Nothing was changed." % (rule.id, rule.id))
+    _check_secrets(list(forbid.paths + forbid.commands + requires), root)
+    if forbid.paths or forbid.commands:
+        store.set_field(root, rule.id, "forbid", store.Scope(False, _merged(rule.forbid.paths, forbid.paths),
+                                                            _merged(rule.forbid.commands, forbid.commands)))
+    if requires:
+        store.set_field(root, rule.id, "requires", _merged(rule.requires, requires))
+    _write("nsit: %s now has a breaking action nsit can check. If it was just broken, run `nsit breach %s`." %
+           (rule.id, rule.id))
+    return 0
+
+
+def _adopt_line(root: Path, target: str, forbid: store.Scope, requires: Tuple[str, ...],
+                commands: Tuple[str, ...]) -> int:
+    m = _FILE_LINE.match(target)
+    rel, lineno = similar.normalize_rel(m.group(1)), int(m.group(2))  # type: ignore[union-attr]
+    if rel is None or not similar.is_instruction(rel) or similar.is_private(root, rel):
+        raise Refuse("nsit: that file is not an instruction file nsit may enforce (private instruction files, "
+                     "such as CLAUDE.local.md, are never read or enforced). Nothing was changed.")
+    line = similar.instruction_line(root, rel, lineno)
+    if line is None:
+        raise Refuse("nsit: that line doesn't exist; nothing was changed.")
+    digest = similar.line_hash(line)
+    for r in store.load(root).rules:
+        m2 = re.match(r"(.+):\d+ #([0-9a-f]+)\Z", r.source or "")
+        if m2 and similar.normalize_rel(m2.group(1)) == rel and m2.group(2) == digest:
+            raise Refuse("nsit: %s already enforces that line; nothing was changed." % r.id)
+    for rec in enforce._records(env.read_state(root)).values():
+        source = rec.get("source") if isinstance(rec, dict) else None
+        if isinstance(source, str) and source.startswith("%s:" % rel) and source.endswith(" #" + digest) \
+                and rec.get("ended") is not True:
+            raise Refuse("nsit: that line is a clear written rule nsit already enforces as %s; nothing was "
+                         "changed." % rec.get("rule_id"))
+    if requires and not commands:
+        raise Refuse("nsit: `requires` needs the commands it must come before, as `command:` lines; nothing was "
+                     "changed.")
+    lines = similar._read_lines(root.resolve(), rel) or []
+    file_scope = similar._file_scope(rel, lines)
+    scope = store.Scope(False, file_scope.paths, commands) if commands else file_scope
+    title = "Enforces %s:%d" % (rel, lineno)
+    _check_secrets([title] + list(forbid.paths + forbid.commands + requires + commands + scope.paths), root)
+    head = env.repo_info(root).head
+    stored = store.add(root, store.Rule(title=title, scope=scope, forbid=forbid, requires=requires,
+                                        by=_git_name(root), date=time.strftime("%Y-%m-%d", time.gmtime()),
+                                        commit=head[:12] if head else None,
+                                        source="%s:%d #%s" % (rel, lineno, digest)))
+    _write("nsit: saved %s, which enforces %s:%d without copying its text. If it was just broken, run "
+           "`nsit breach %s`." % (stored.id, rel, lineno, stored.id))
     return 0
 
 
@@ -573,9 +721,15 @@ def _cmd_list(root: Path, args: Sequence[str]) -> int:
     memory = store.load(root)
     for notice in memory.notices:
         _write(notice)
-    if not memory.rules:
+    written = [r for r in enforce.with_written(root, memory.rules) if r.kind == "written"]
+    if not memory.rules and not written:
         _write("nsit: no rules yet.")
         return 0
+    if written:
+        sources = _withhold(root, [r.source.split(" #", 1)[0] for r in written])
+        for r, source in zip(written, sources):
+            _write("%s  written rule at %s · enforce %s · forbid %s" % (r.id, source, r.enforce,
+                                                                         _scope_text(r.forbid)))
     raw = ["\n".join([r.title, r.why or "", r.by or "", r.until or "", r.source or ""]
                       + list(r.scope.paths + r.scope.commands + r.scope.keywords + r.forbid.paths
                              + r.forbid.commands + r.requires)) for r in memory.rules]
@@ -633,9 +787,7 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
         if cmd == "--version" and not args:
             _write("nsit %s" % __version__)
             return 0
-        if cmd in LATER:
-            raise Usage("nsit: `%s` is not available in this version." % cmd)
-        if cmd not in ("add", "replace", "end", "keep", "list", "similar"):
+        if cmd not in ("add", "replace", "end", "keep", "adopt", "breach", "allow", "list", "similar"):
             raise Usage(USAGE)
         root = env.project_root()
         if cmd == "add":
@@ -646,6 +798,12 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
             return _cmd_end(root, args)
         if cmd == "keep":
             return _cmd_keep(root, args)
+        if cmd == "adopt":
+            return _cmd_adopt(root, args, stdin)
+        if cmd == "breach":
+            return _cmd_breach(root, args)
+        if cmd == "allow":
+            return _cmd_allow(root, args)
         if cmd == "list":
             return _cmd_list(root, args)
         return _cmd_similar(root, args)

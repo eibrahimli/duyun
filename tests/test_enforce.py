@@ -1,0 +1,575 @@
+"""T09: enforcement, adoption and approvals: confirmed violations, blocks and when not to
+block, clear written rules, adopt, breach and allow, and the PreToolUse gates."""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import stat
+from pathlib import Path
+from unittest import mock
+
+from support import SOLUTION, ProjectCase, fixture
+
+from nsit import cli, enforce, env, secrets, similar, store
+
+SESSION = "00000000-0000-4000-8000-000000000001"
+OTHER = "00000000-0000-4000-8000-000000000002"
+
+
+def load_dispatch():
+    spec = importlib.util.spec_from_file_location("nsit_dispatch_t09", str(SOLUTION / "hooks" / "dispatch.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dispatch = load_dispatch()
+
+
+def fake_secret() -> str:
+    return "sk-ant-" + "x" * 24
+
+
+def block(rid: str, title: str, **fields: str) -> str:
+    lines = ["## %s: %s" % (rid, title)]
+    for key in ("why", "scope", "forbid", "requires", "enforce", "refs", "until", "source"):
+        if fields.get(key):
+            lines.append("- %s: %s" % (key, fields[key]))
+    return "\n".join(lines) + "\n"
+
+
+PNPM = block("R-3f2a9c", "Use pnpm, not npm", why="npm writes a second lockfile",
+             scope="commands `npm *`", forbid="commands `npm install`")
+NEVER_NPM = "Never run `npm install`; use `pnpm install`."
+
+
+class EnforceCase(ProjectCase):
+    session = SESSION
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mem = self.project / ".claude" / "project-memory"
+        self.mem.mkdir(parents=True)
+        stubs = self.tmp / "stubs"
+        stubs.mkdir()
+        for name in ("npm", "pnpm", "make"):
+            path = stubs / name
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        git_dir = os.path.dirname(shutil.which("git") or "/usr/bin/git")
+        os.environ["PATH"] = os.pathsep.join([str(stubs), git_dir])
+        os.environ.pop(enforce_session_var(), None)
+        self.calls = 0
+
+    def tearDown(self) -> None:
+        os.environ.pop(enforce_session_var(), None)
+        super().tearDown()
+
+    # files
+    def rules(self, permanent: str = "", temporary: str = "") -> None:
+        if permanent:
+            (self.mem / "permanent.md").write_text("# Permanent rules\n\n" + permanent, encoding="utf-8")
+        if temporary:
+            (self.mem / "temporary.md").write_text("# Temporary rules\n\n" + temporary, encoding="utf-8")
+
+    def claude_md(self, *lines: str, rel: str = "CLAUDE.md") -> None:
+        path = self.project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def loaded(self, rid: str):
+        return next((r for r in store.load(self.project).rules if r.id == rid), None)
+
+    # hooks
+    def out(self, name: str, fixture_name: str, **changes) -> dict:
+        data = fixture(fixture_name)
+        data["cwd"] = str(self.project)
+        data["session_id"] = self.session
+        data.update(changes)
+        text = dispatch.handle(name, json.dumps(data).encode("utf-8"))
+        return json.loads(text) if text else {}
+
+    def start(self) -> dict:
+        return self.out("SessionStart", "session_start_startup.json")
+
+    def tool_id(self) -> str:
+        self.calls += 1
+        return "toolu_t09_%04d" % self.calls
+
+    def pre(self, command: str, tid: str = None, **changes) -> dict:
+        return self.out("PreToolUse", "pre_tool_use_bash.json", tool_input={"command": command},
+                        tool_use_id=tid or self.tool_id(), **changes)
+
+    def attempt(self, command: str, succeed: bool = True, **changes) -> dict:
+        """PreToolUse, then (unless denied) PostToolUse or PostToolUseFailure, as Claude Code runs them."""
+        tid = self.tool_id()
+        out = self.pre(command, tid, **changes)
+        if decision(out) != "deny":
+            if succeed:
+                post = self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": command},
+                                tool_use_id=tid, **changes)
+                out["post"] = post
+            else:
+                self.out("PostToolUseFailure", "post_tool_use_failure_bash.json", tool_input={"command": command},
+                         tool_use_id=tid, error="Exit code 1", **changes)
+        return out
+
+    def edit(self, path: str, new: str = "b", tool: str = "Edit") -> dict:
+        full = path if os.path.isabs(path) else str(self.project / path)
+        if tool == "Write":
+            ti = {"file_path": full, "content": new}
+        elif tool == "NotebookEdit":
+            ti = {"notebook_path": full, "new_source": new, "cell_id": "c1"}
+        else:
+            ti = {"file_path": full, "old_string": "a", "new_string": new}
+        return self.out("PreToolUse", "pre_tool_use_edit.json", tool_name=tool, tool_input=ti,
+                        tool_use_id=self.tool_id())
+
+    # cli
+    def nsit(self, *args: str, stdin: str = "", session: str = None):
+        if session:
+            os.environ[enforce_session_var()] = session
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(list(args), stdin=io.BytesIO(stdin.encode("utf-8")))
+        finally:
+            os.environ.pop(enforce_session_var(), None)
+        return code, out.getvalue() + err.getvalue()
+
+
+def enforce_session_var() -> str:
+    from nsit import expiry
+    return expiry.SESSION_VAR
+
+
+def decision(out: dict) -> str:
+    return out.get("hookSpecificOutput", {}).get("permissionDecision", "")
+
+
+def reason(out: dict) -> str:
+    return out.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+
+
+def context(out: dict) -> str:
+    return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+# ---------------------------------------------------------------- violations and blocks
+
+class ViolationTest(EnforceCase):
+    def test_one_violation_blocks_the_next_attempt(self) -> None:
+        self.rules(PNPM)
+        self.start()
+        first = self.attempt("npm install")
+        self.assertEqual(decision(first), "deny")
+        self.assertIn("Paused once", reason(first))
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "remind", "a pause doesn't count")
+        retry = self.attempt("npm install")
+        self.assertEqual(decision(retry), "")
+        self.assertIn("R-3f2a9c was broken", context(retry["post"]))
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "block", "a successful retry after the pause counts")
+        out = self.attempt("npm install")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("Blocked", reason(out))
+        self.assertIn("npm writes a second lockfile", reason(out))
+        self.assertIn("nsit allow R-3f2a9c", reason(out))
+        self.assertEqual(decision(self.attempt("cd web && npm install")), "deny")
+        self.assertEqual(decision(self.attempt("npm run build")), "")
+
+    def test_a_failed_attempt_does_not_count(self) -> None:
+        self.rules(PNPM)
+        self.start()
+        self.attempt("npm install")  # pause
+        self.assertEqual(decision(self.attempt("npm install", succeed=False)), "")
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "remind")
+        self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_only_parts_that_ran_count(self) -> None:
+        self.rules(PNPM)
+        self.start()
+        self.attempt("npm install")  # pause
+        self.attempt("npm install || true")  # npm may have failed
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "remind")
+
+    def test_a_lesson_never_blocks(self) -> None:
+        self.rules(block("R-1e5500", "Run tests with pnpm", why="npm test fails here",
+                         scope="commands `npm test*`", forbid="commands `npm test`", enforce="advisory"))
+        self.start()
+        self.assertEqual(decision(self.attempt("npm test")), "deny")  # one reminder (R2)
+        self.attempt("npm test")
+        self.assertEqual(self.loaded("R-1e5500").enforce, "advisory")
+        self.assertEqual(decision(self.attempt("npm test")), "")
+        code, text = self.nsit("breach", "R-1e5500")
+        self.assertEqual(code, 1)
+        self.assertIn("lesson", text)
+
+    def test_breach_blocks_from_now_on(self) -> None:
+        self.rules(PNPM)
+        code, text = self.nsit("breach", "R-3f2a9c")
+        self.assertEqual(code, 0, text)
+        self.start()
+        out = self.pre("npm install")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("Blocked", reason(out))
+        self.assertNotIn("Paused", reason(out), "a block counts as shown: no second, pause reason")
+
+    def test_requires_rule_violation_and_block(self) -> None:
+        self.rules(block("R-0b1c2d", "Run make lint before committing", why="CI rejects unlinted code",
+                         scope="commands `git commit *`", requires="`make lint`"))
+        self.start()
+        self.out("PostToolUse", "post_tool_use_edit.json", tool_use_id=self.tool_id(),
+                 tool_input={"file_path": str(self.project / "a.py"), "old_string": "a", "new_string": "b"})
+        self.assertEqual(decision(self.attempt("git commit -m x")), "deny")  # pause
+        self.attempt("git commit -m x")
+        self.assertEqual(self.loaded("R-0b1c2d").enforce, "block")
+        self.assertEqual(decision(self.pre("git commit -m y")), "deny")
+        self.assertEqual(decision(self.pre("make lint && git commit -m y")), "")
+
+
+class NoBlockTest(EnforceCase):
+    def blocking(self, **fields: str) -> str:
+        fields.setdefault("scope", "commands `npm *`")
+        fields.setdefault("forbid", "commands `npm install`")
+        return block("R-b10c00", "Use pnpm, not npm", why="lockfile", enforce="block", **fields)
+
+    def test_no_block_once_the_rule_ended(self) -> None:
+        self.rules(self.blocking())
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        store.end(self.project, "R-b10c00", "done", "Jane")
+        self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_live_recheck_ends_a_rule_merged_since_the_last_check(self) -> None:
+        self.init_repo()
+        self.git("switch", "-q", "-c", "feature")
+        (self.project / "f.txt").write_text("f\n", encoding="utf-8")
+        self.git("add", "f.txt")
+        self.git("commit", "-q", "-m", "feature")
+        self.git("switch", "-q", "main")
+        main = self.git("rev-parse", "HEAD").strip()
+        self.rules(temporary=self.blocking(until="merged `feature` -> `main` (main at %s)" % main))
+        self.start()  # sees feature outside main
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        self.git("merge", "-q", "--no-ff", "-m", "merge feature", "feature")  # no hook saw it
+        out = self.pre("npm install")
+        self.assertEqual(decision(out), "")
+        self.assertIn("has ended", context(out))
+        self.assertIsNone(self.loaded("R-b10c00"))
+
+    def test_no_block_when_the_source_line_changed(self) -> None:
+        line = "- Installs go through the workspace tool."
+        self.claude_md("# Rules", "", line)
+        self.rules(self.blocking(source="CLAUDE.md:3 #%s" % similar.line_hash(line)))
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        self.claude_md("# Rules", "", "- Installs go through whatever tool you like.")
+        out = self.pre("npm install")
+        self.assertEqual(decision(out), "")
+        self.assertIn("not blocked", context(out))
+        notice = self.start()  # the next session says so, and the rule stops pausing too
+        self.assertIn("nsit adopt", notice.get("systemMessage", ""))
+        self.session = OTHER
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_no_block_when_a_ref_is_gone(self) -> None:
+        (self.project / "package.json").write_text("{}\n", encoding="utf-8")
+        self.rules(self.blocking(refs="`package.json`"))
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        (self.project / "package.json").unlink()
+        self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_no_block_outside_the_rules_paths(self) -> None:
+        (self.project / "api").mkdir()
+        (self.project / "web").mkdir()
+        self.rules(self.blocking(scope="paths `api/**`"))
+        self.start()
+        self.assertEqual(decision(self.pre("cd web && npm install")), "")
+        self.assertEqual(decision(self.pre("cd api && npm install")), "deny")
+
+    def test_no_block_on_a_command_that_cannot_be_parsed(self) -> None:
+        self.rules(self.blocking())
+        self.start()
+        self.assertEqual(self.pre("npm install 'unterminated"), {})
+
+    def test_an_exception_allows_exactly_one_action(self) -> None:
+        self.rules(self.blocking())
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        code, text = self.nsit("allow", "R-b10c00", session=SESSION)
+        self.assertEqual(code, 0, text)
+        out = self.attempt("npm install")
+        self.assertEqual(decision(out), "")
+        self.assertIn("exception", context(out))
+        self.assertIn("Exception for R-b10c00", (self.mem / "history.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.loaded("R-b10c00").enforce, "block")
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_an_exception_unblocks_an_unseen_rule_without_a_pause(self) -> None:
+        self.rules(self.blocking())
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_an_exception_stays_in_its_session(self) -> None:
+        self.rules(self.blocking())
+        self.start()
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        self.session = OTHER
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny", "a parallel session (RF6)")
+        self.session = SESSION
+        self.out("SessionEnd", "session_end.json")
+        self.assertEqual(decision(self.pre("npm install")), "deny", "expires with the session")
+
+    def test_allow_needs_a_session(self) -> None:
+        self.rules(self.blocking())
+        code, text = self.nsit("allow", "R-b10c00")
+        self.assertEqual(code, 1)
+        self.assertIn("session", text)
+
+
+# ---------------------------------------------------------------- clear written rules
+
+class WrittenTest(EnforceCase):
+    def test_a_clear_written_rule_pauses_then_blocks(self) -> None:
+        self.claude_md("# Project", "", "- " + NEVER_NPM)
+        self.start()
+        first = self.attempt("npm install")
+        self.assertEqual(decision(first), "deny")
+        self.assertIn("CLAUDE.md:3", reason(first))
+        self.assertNotIn("pnpm install", reason(first), "cited, not quoted")
+        self.assertEqual(decision(self.attempt("npm install")), "")  # the retry: a violation
+        out = self.attempt("npm install")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("Blocked", reason(out))
+        self.assertIn("CLAUDE.md:3", reason(out))
+        state = (self.mem / ".state" / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn("pnpm", state, "no copied text")
+        self.assertNotIn("Never", state)
+        self.assertEqual(decision(self.pre("npm run build")), "")
+
+    def test_what_derives_nothing(self) -> None:
+        self.claude_md("# Project", "",
+                       "- Don't run `npm install` without `--frozen-lockfile`.",
+                       "- Never commit `.env`.",
+                       "- Never run `not-a-program-here x`.",
+                       "- Never run `npm install` unless the lockfile changed.",
+                       "",
+                       "```",
+                       NEVER_NPM,
+                       "```")
+        self.assertEqual(enforce.derive_written(self.project), [])
+
+    def test_what_derives(self) -> None:
+        self.claude_md("# Project", "",
+                       "- **Never** run `npm install`.",
+                       "- Do not edit `dist/**`.",
+                       "* must not use `make deploy`")
+        found = {(r.source.split(" #")[0], r.forbid.commands, r.forbid.paths)
+                 for r in enforce.derive_written(self.project)}
+        self.assertEqual(found, {("CLAUDE.md:3", ("npm install",), ()), ("CLAUDE.md:4", (), ("dist/**",)),
+                                 ("CLAUDE.md:5", ("make deploy",), ())})
+
+    def test_a_memory_rule_without_forbid_is_derived(self) -> None:
+        self.rules(block("R-a0a0a0", "Never run `npm install`", why="lockfile", scope="commands `npm *`"))
+        self.start()
+        self.assertEqual(decision(self.attempt("npm install")), "deny")
+        self.attempt("npm install")
+        self.assertEqual(self.loaded("R-a0a0a0").enforce, "block")
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_a_nested_file_applies_in_its_folder(self) -> None:
+        (self.project / "api").mkdir()
+        self.claude_md("- " + NEVER_NPM, rel="web/CLAUDE.md")
+        self.start()
+        self.assertEqual(decision(self.pre("cd api && npm install")), "")
+        self.assertEqual(decision(self.pre("cd web && npm install")), "deny")
+
+    def test_end_on_a_derived_rule_only_stops_enforcing_it(self) -> None:
+        self.claude_md("- " + NEVER_NPM)
+        self.start()
+        rid = enforce.derive_written(self.project)[0].id
+        before = (self.project / "CLAUDE.md").read_bytes()
+        code, text = self.nsit("end", rid, "--reason", "not needed")
+        self.assertEqual(code, 0, text)
+        self.assertEqual((self.project / "CLAUDE.md").read_bytes(), before)
+        self.assertEqual(decision(self.pre("npm install")), "")
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "", "still ended after a rescan")
+
+    def test_list_shows_derived_rules(self) -> None:
+        self.claude_md("- " + NEVER_NPM)
+        self.start()
+        code, text = self.nsit("list")
+        self.assertEqual(code, 0)
+        self.assertIn("CLAUDE.md:1", text)
+        self.assertNotIn("pnpm", text)
+
+
+# ---------------------------------------------------------------- adopt and private files
+
+class AdoptTest(EnforceCase):
+    LINE = "- Deploys go through the release pipeline."
+
+    def test_an_adopted_line_blocks_after_one_violation_without_copying_text(self) -> None:
+        self.claude_md("# Project", "", self.LINE)
+        code, text = self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")
+        self.assertEqual(code, 0, text)
+        perm = (self.mem / "permanent.md").read_text(encoding="utf-8")
+        self.assertIn("Enforces CLAUDE.md:3", perm)
+        self.assertNotIn("release pipeline", perm)
+        self.start()
+        self.assertEqual(decision(self.attempt("make deploy")), "deny")
+        self.attempt("make deploy")
+        out = self.attempt("make deploy")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("CLAUDE.md:3", reason(out))
+        self.assertNotIn("release pipeline", reason(out))
+
+    def test_adopt_then_breach_a_memory_rule(self) -> None:
+        self.rules(block("R-c0ffee", "Deploy only through CI", why="audit trail", scope="keywords deploy"))
+        code, text = self.nsit("breach", "R-c0ffee")
+        self.assertEqual(code, 1)
+        self.assertIn("nsit adopt", text)
+        self.assertEqual(self.nsit("adopt", "R-c0ffee", stdin="forbid_command: make deploy\n")[0], 0)
+        self.assertEqual(self.nsit("breach", "R-c0ffee")[0], 0)
+        self.start()
+        self.assertEqual(decision(self.pre("make deploy")), "deny")
+
+    def test_adopt_refuses_lines_already_enforced(self) -> None:
+        self.claude_md("- " + NEVER_NPM)
+        self.start()
+        code, text = self.nsit("adopt", "CLAUDE.md:1", stdin="forbid_command: npm install\n")
+        self.assertEqual(code, 1)
+        self.assertIn("already enforces", text)
+
+    def test_private_files_are_never_opened_adopted_or_scanned(self) -> None:
+        self.init_repo()
+        for name in ("CLAUDE.local.md", "sub/claude.local.md"):
+            self.claude_md("- " + NEVER_NPM, rel=name)
+        (self.project / "link").mkdir()
+        os.symlink(str(self.project / "CLAUDE.local.md"), str(self.project / "link" / "CLAUDE.md"))
+        opened = []
+        real_read = env.read_nofollow
+        real_open = os.open
+
+        def spy_read(path, limit=None):
+            opened.append(str(path))
+            return real_read(path, limit)
+
+        def spy_open(path, *a, **k):
+            opened.append(str(path))
+            return real_open(path, *a, **k)
+        with mock.patch.object(env, "read_nofollow", spy_read), mock.patch.object(os, "open", spy_open):
+            self.start()
+            self.assertEqual(decision(self.pre("npm install")), "")
+            for target in ("CLAUDE.local.md:1", "sub/claude.local.md:1", "link/CLAUDE.md:1"):
+                code, text = self.nsit("adopt", target, stdin="forbid_command: npm install\n")
+                self.assertEqual(code, 1, target)
+                self.assertIn("private", text)
+            out = self.edit("CLAUDE.local.md", "token " + fake_secret(), tool="Write")
+            self.assertEqual(decision(out), "deny")
+            self.assertEqual(decision(self.edit("sub/claude.local.md", "x " + fake_secret())), "deny")
+            self.assertEqual(decision(self.edit("link/CLAUDE.md", "x " + fake_secret())), "deny")
+        self.assertEqual([p for p in opened if "local.md" in p.casefold()], [])
+        self.assertEqual(enforce.derive_written(self.project), [])
+
+    def test_a_secret_in_a_user_level_instruction_file_is_denied(self) -> None:
+        home_rules = self.home / ".claude"
+        out = self.edit(str(home_rules / "CLAUDE.md"), "key " + fake_secret(), tool="Write")
+        self.assertEqual(decision(out), "deny")
+        self.assertEqual(decision(self.edit(str(home_rules / "rules" / "x.md"), "k " + fake_secret())), "deny")
+
+
+# ---------------------------------------------------------------- gates
+
+class GateTest(EnforceCase):
+    def test_end_replace_and_allow_ask_for_approval_however_called(self) -> None:
+        nsit_path = str(SOLUTION / "bin" / "nsit")
+        cli_path = str(SOLUTION / "lib" / "nsit" / "cli.py")
+        for command in ("nsit end R-abcdef --reason done", nsit_path + " end R-abcdef --reason done",
+                        "python3 %s end R-abcdef --reason x" % cli_path, "python3 -I %s end R-1 --reason x" % nsit_path,
+                        "cd sub && nsit replace R-abcdef <<'EOF'\ntitle: x\nEOF", "nsit allow R-abcdef",
+                        "true && NSIT_SESSION_ID=x nsit end R-1 --reason y", "bash -c 'nsit end R-1 --reason y'"):
+            with self.subTest(command=command):
+                out = self.pre(command)
+                self.assertEqual(decision(out), "ask")
+                self.assertIn("approval", reason(out))
+        for command in ("nsit list", "nsit add <<'EOF'\ntitle: x\nEOF", "nsit similar end", "echo nsit"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "")
+
+    def test_memory_files_are_guarded(self) -> None:
+        self.rules(PNPM)
+        self.assertEqual(decision(self.edit(".claude/project-memory/permanent.md")), "deny")
+        self.assertEqual(decision(self.edit(".claude/project-memory/new.md", tool="Write")), "deny")
+        for command in ("echo x >> .claude/project-memory/permanent.md",
+                        "cd .claude && echo x > project-memory/temporary.md",
+                        "tee -a .claude/project-memory/history.md < x",
+                        "cp /tmp/x .claude/project-memory/permanent.md",
+                        "mv .claude/project-memory/permanent.md /tmp/",
+                        "rm -f .claude/project-memory/permanent.md",
+                        "sed -i '' s/a/b/ .claude/project-memory/permanent.md",
+                        "truncate -s 0 '%s'" % (self.mem / "permanent.md")):
+            with self.subTest(command=command):
+                out = self.pre(command)
+                self.assertEqual(decision(out), "deny")
+                self.assertIn("nsit", reason(out))
+        for command in ("cat .claude/project-memory/permanent.md", "sed -n 1p .claude/project-memory/permanent.md",
+                        "grep pnpm .claude/project-memory/permanent.md > /tmp/out"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "")
+
+    def test_a_secret_in_a_claude_md_edit_names_only_the_detector_or_key(self) -> None:
+        (self.project / ".env").write_text("DEPLOY_TOKEN=Zq8vLm2pRt5wXy9b\n", encoding="utf-8")
+        out = self.edit("CLAUDE.md", "Deploy with Zq8vLm2pRt5wXy9b from now on.")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("DEPLOY_TOKEN", reason(out))
+        self.assertNotIn("Zq8vLm2pRt5wXy9b", json.dumps(out))
+        out = self.edit(".claude/rules/api.md", "key: " + fake_secret(), tool="Write")
+        self.assertEqual(decision(out), "deny")
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertEqual(decision(self.edit("CLAUDE.md", "Use pnpm, not npm.")), "")
+        self.assertEqual(decision(self.edit("src/app.py", "x = '%s'" % fake_secret())), "")
+
+    def test_a_failed_secret_check_denies(self) -> None:
+        with mock.patch.object(secrets, "check", return_value=secrets.Verdict(secrets.FAILED, ["x"])):
+            out = self.edit("CLAUDE.md", "Use pnpm.")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("check", reason(out))
+        with mock.patch.object(enforce, "_new_texts", side_effect=RuntimeError("boom")):
+            self.assertEqual(decision(self.edit("CLAUDE.md", "Use pnpm.")), "deny")
+
+    def test_an_internal_error_lets_the_action_through(self) -> None:
+        self.rules(block("R-b10c00", "Use pnpm", scope="commands `npm *`", forbid="commands `npm install`",
+                         enforce="block"))
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        with mock.patch.object(enforce, "_enforce", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.pre("npm install"), {})  # delivery saw the rule already: no pause either
+        with mock.patch.object(enforce, "_shell_writes_memory", side_effect=RuntimeError("boom")):
+            self.assertEqual(decision(self.pre("echo x >> .claude/project-memory/permanent.md")), "")
+
+
+class StateTest(EnforceCase):
+    def test_state_holds_no_free_text(self) -> None:
+        self.claude_md("- " + NEVER_NPM)
+        self.start()
+        self.attempt("npm install")
+        self.attempt("npm install")
+        for path in (self.mem / ".state").glob("*.json"):
+            data = path.read_text(encoding="utf-8")
+            self.assertNotIn("use", data.replace("used", ""))
+            env._check_fields(json.loads(data), "state")
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

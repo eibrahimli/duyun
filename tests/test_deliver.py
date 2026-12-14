@@ -168,7 +168,10 @@ class WhereRulesArrive(DeliverCase):
         self.assertEqual(self.raw("PreToolUse", "pre_tool_use_bash.json", tool_input={"command": "npm i"}), "")
 
     def test_instruction_records_are_not_injected(self) -> None:
-        self.rules(block("R-5c0e00", "Enforces CLAUDE.md:3", source="CLAUDE.md:3 #abcdef12",
+        from nsit import similar
+        line = "- Install dependencies with the workspace tool."  # T09: the source line must exist
+        (self.project / "CLAUDE.md").write_text("# Rules\n\n%s\n" % line, encoding="utf-8")
+        self.rules(block("R-5c0e00", "Enforces CLAUDE.md:3", source="CLAUDE.md:3 #%s" % similar.line_hash(line),
                          scope="commands `npm *`"))
         self.assertNotIn("R-5c0e00", self.context(self.start()))
         self.assertEqual(self.bash("npm test"), {})
