@@ -217,6 +217,31 @@ class FailureTest(SweepCase):
         self.assertNotIn(fake_secret(), json.dumps(out))
 
 
+class RobustTest(SweepCase):
+    def test_one_unsafe_file_does_not_stop_the_scan(self) -> None:
+        self.add_by_hand()
+        (self.tmp / "elsewhere.md").write_text("# History\n", encoding="utf-8")
+        (self.mem / "history.md").symlink_to(self.tmp / "elsewhere.md")
+        out = self.start()
+        self.assertIn("R-5ec4e7", out["systemMessage"])
+        self.assertNotIn(fake_secret(), json.dumps(out))
+
+    def test_crlf_line_number(self) -> None:
+        text = ("# Permanent rules\n\n" + PNPM + "\n" + leaky()).replace("\n", "\r\n")
+        self.permanent.write_bytes(text.encode("utf-8"))
+        out = self.start()
+        self.assertIn("permanent.md:10`", out["systemMessage"])  # the why line
+        self.assertEqual(self.permanent.read_bytes(), text.encode("utf-8"))
+
+    def test_report_is_honest_when_state_cannot_be_saved(self) -> None:
+        self.add_by_hand()
+        with mock.patch("nsit.env.update_state", side_effect=OSError("disk")):
+            result = sweep.on_session_start(fixture("session_start_startup.json"), self.project)
+        self.assertIn("R-5ec4e7", result["notice"])
+        self.assertNotIn("no longer shows", result["notice"])
+        self.assertNotIn(fake_secret(), json.dumps(result))
+
+
 class HookRunTest(SweepCase):
     def test_real_hook_process(self) -> None:
         self.add_by_hand()

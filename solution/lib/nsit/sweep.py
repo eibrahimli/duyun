@@ -35,15 +35,22 @@ def withheld(root: Path, state: Optional[Dict[str, Any]] = None) -> Set[str]:
 
 
 def _read(root: Path) -> Optional[Dict[str, bytes]]:
-    """The memory files that exist, by name; None without a memory folder. Raises
-    env.Unsafe for a symlinked or unreadable file (store.load reports those)."""
+    """The memory files that exist and are safe to read, by name; None without a memory
+    folder. A symlinked or unreadable file is skipped, as store.load skips it (and
+    reports it), so the others are still scanned."""
     from . import store
-    mdir = store._memory_dir(root)
+    try:
+        mdir = store._memory_dir(root)
+    except env.Unsafe:
+        return None
     if mdir is None:
         return None
     raw = {}  # type: Dict[str, bytes]
     for name in store.FILES:
-        data = store._read(mdir / name, "%s/%s" % (store.MEMORY_REL, name))
+        try:
+            data = store._read(mdir / name, "%s/%s" % (store.MEMORY_REL, name))
+        except env.Unsafe:
+            continue
         if data is not None:
             raw[name] = data
     return raw
@@ -66,7 +73,7 @@ def _scan(root: Path, raw: Dict[str, bytes]) -> List[Tuple[str, int, str, Option
     return hits
 
 
-def _report(hits: List[Tuple[str, int, str, Optional[str]]]) -> str:
+def _report(hits: List[Tuple[str, int, str, Optional[str]]], saved: bool) -> str:
     from . import store
     lines = []
     for name, line, reason, rid in hits[:MAX_LINES]:
@@ -76,8 +83,10 @@ def _report(hits: List[Tuple[str, int, str, Optional[str]]]) -> str:
         lines.append("- %d more" % (len(hits) - MAX_LINES))
     ids = sorted({rid for _n, _l, _r, rid in hits if rid})
     text = ("nsit: the project memory files hold what looks like a secret:\n%s\n" % "\n".join(lines))
-    if ids:
+    if ids and saved:
         text += "nsit no longer shows or enforces %s. " % ", ".join(ids)
+    elif ids:
+        text += "nsit could not save this, so it may still show %s: don't quote it. " % ", ".join(ids)
     end = (" or approve `nsit end %s` (history then keeps only the ID)" % ids[0]) if len(ids) == 1 else \
         (" or approve `nsit end` for each rule (history then keeps only the ID)" if ids else "")
     return text + ("nsit never rewrites these files: remove the secret by editing the file%s, and rotate it "
@@ -90,10 +99,7 @@ FAILED = ("nsit: the secret check of the project memory files failed, so they ar
 
 def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str, Any]]:
     from . import store
-    try:
-        raw = _read(root)
-    except env.Unsafe:
-        return None
+    raw = _read(root)
     if raw is None:
         return None
     hashes = {n: store._hash(data)[len("sha256:"):] for n, data in raw.items()}
@@ -112,11 +118,12 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return state
     try:
         env.update_state(root, change)
+        saved = True
     except (env.Unsafe, ValueError, OSError, RuntimeError):
-        pass  # nothing saved: the next run scans again
+        saved = False  # nothing saved: the next run scans again
     if not hits:
         return None
-    text = _report(hits)
+    text = _report(hits, saved)
     return {"notice": text, "context": text}
 
 
