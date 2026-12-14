@@ -294,6 +294,8 @@ def _base(name: str) -> str:
 def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name: Optional[str],
             recorded: Optional[str], state: Dict[str, Any]) -> Outcome:
     root = git.root
+    if git.late():
+        return Outcome(UNCLEAR, None)
     rows = git.rows()
     if rows is None or git.late() or git.merging():
         return Outcome(UNCLEAR, None)
@@ -310,12 +312,16 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
     tips.update(current)
     deleted = sorted(n for n in seen if n not in current)
     inside = {}  # type: Dict[str, bool]
+    pruned = set()  # type: Set[str]
     for tip in sorted(set(tips.values())):
         if git.late():
             return Outcome(UNCLEAR, None)
         result = _in(root, tip, tops)
-        if result is None and not any(tips[n] == tip for n in current):
-            result = False if _exists(root, tip) is False else None  # a deleted branch's pruned tip
+        if result is None and not any(tips[n] == tip for n in current) and _exists(root, tip) is False:
+            # a deleted branch's tip that may be pruned, or git failing: not merged as far as
+            # this check can tell, but never recorded as seen outside, which would prove a merge
+            result = False
+            pruned.add(tip)
         if result is None:
             return Outcome(UNCLEAR, None)
         inside[tip] = result
@@ -327,7 +333,7 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
         keep = sorted(tips, key=lambda n: (n not in current, n))[:MAX_BRANCHES]
         obs[TIPS] = {n: tips[n] for n in keep}
         new_outside = dict(outside)
-        new_outside.update({n: tips[n] for n in keep if not inside[tips[n]]})
+        new_outside.update({n: tips[n] for n in keep if not inside[tips[n]] and tips[n] not in pruned})
         obs[OUTSIDE] = {n: c for n, c in new_outside.items() if n in obs[TIPS]}
     if not tips:
         return Outcome(UNCLEAR, None)
@@ -341,7 +347,9 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
     # every tip is in the target: prove each branch's merge came after the rule
     recorded_full = _resolve(root, recorded) if recorded and recorded_name == target else None
     bottoms = list(dict.fromkeys(([recorded_full] if recorded_full else []) + bottoms))
-    walk = _walk(root, tops, bottoms) if bottoms and not git.late() else None
+    if git.late():
+        return Outcome(UNCLEAR, None)
+    walk = _walk(root, tops, bottoms) if bottoms else None
     merges = {}  # type: Dict[str, Optional[str]]
     proofs = []
     unproven = []
@@ -354,7 +362,9 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
                                                                       _short(merges[tip])))
             continue
         own = sorted({c for n, c in outside.items() if _base(n) == _base(name)})
-        seen_out = next((c for c in own if not git.late() and _in(root, c, [tip])), None)
+        if own and git.late():
+            return Outcome(UNCLEAR, None)  # out of time: no notice that may be wrong
+        seen_out = next((c for c in own if _in(root, c, [tip])), None)
         if seen_out:
             proofs.append("%s at %s is in `%s`, and was seen outside it at %s" % (
                 _names([name]), _short(tip), target, _short(seen_out)))
@@ -455,6 +465,8 @@ def evaluate(root: Path, rule: Any, state: Dict[str, Any], now: Optional[float] 
             return Outcome(EXPIRED, "session %s has ended" % sid)
         return Outcome(ACTIVE if ended is False else UNCLEAR, None)
     if kind in ("exists", "missing"):
+        if git is not None and git.late():
+            return Outcome(UNCLEAR, None)
         return _path(Path(root), kind, parsed[1])
     _k, glob, target, recorded_name, recorded = parsed
     return _merged(git or _Git(Path(root)), rule.id, glob, target, recorded_name, recorded, state)

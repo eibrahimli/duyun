@@ -658,3 +658,66 @@ class ReviewFindingsTest(ExpiryCase):
         context = self.start()
         context.encode("utf-8")
         self.assertIn(rid, context)
+
+
+class SecondReviewTest(ExpiryCase):
+    """Regressions for the second T08 review."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_repo()
+
+    def test_a_git_failure_on_a_deleted_tip_never_counts_as_seen_outside(self):
+        self.branch_with_work()
+        self.git("merge", "-q", "--ff-only", "redesign")
+        rid = self.add("merged redesign")  # in main already: unclear for good
+        self.git("branch", "-q", "-D", "redesign")
+        real = env.run_git
+        with mock.patch.object(env, "run_git", lambda root, *a, **k: None if a[:1] in (("rev-list",), ("cat-file",))
+                               else real(root, *a, **k)):
+            expiry.check(self.project)
+        self.assertNotEqual(self.evaluate(rid).status, expiry.EXPIRED)
+        expiry.check(self.project)
+        self.assertIsNotNone(self.rule(rid))
+
+    def test_add_refuses_a_path_it_would_change(self):
+        for until in ("missing a  b.txt", "exists a\tb.txt"):
+            code, out = self.run_cli("add", stdin="title: Leave it\npath: web/**\nuntil: %s\n" % until)
+            self.assertEqual(code, 1, out)
+        self.assertFalse(self.mem.exists())
+
+    def test_a_refused_session_rule_changes_no_state(self):
+        os.environ[expiry.SESSION_VAR] = SESSION
+        with mock.patch.object(store, "add", side_effect=store.Refused("nsit: refused")):
+            code, out = self.run_cli("add", stdin="title: Skip slow tests\nglobal: yes\nuntil: session\n")
+        self.assertEqual(code, 1, out)
+        self.assertFalse(self.mem.exists())
+
+    def test_past_the_budget_nothing_ends_and_nothing_is_noticed(self):
+        self.branch_with_work()
+        merged = self.add("merged redesign")
+        self.git("merge", "-q", "--no-ff", "-m", "merge redesign", "redesign")
+        self.git("branch", "empty")
+        unproven = self.add("merged empty", title="Pin the payment SDK version")
+        path = self.add("missing README.txt", title="Translate release notes into Azerbaijani")
+        (self.project / "README.txt").unlink()
+        self.git("rm", "-q", "--cached", "README.txt")
+        ended, partial = expiry.check(self.project, budget=0.0)
+        self.assertEqual((ended, partial), ([], []))
+        for rid in (merged, unproven, path):
+            self.assertIsNotNone(self.rule(rid))
+        ended, partial = expiry.check(self.project)
+        self.assertEqual(sorted(r.id for r, _ in ended), sorted([merged, path]))
+        self.assertEqual([r.id for r, _ in partial], [unproven])
+
+    def test_a_branch_with_commits_never_seen_outside_is_unproven(self):
+        self.branch_with_work("feature/a")
+        rid = self.add("merged feature/* -> main")
+        self.git("merge", "-q", "--ff-only", "feature/a")
+        self.git("switch", "-q", "-c", "feature/b")
+        self.commit("b.txt")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feature/b")  # feature/b was never observed outside
+        outcome = self.evaluate(rid)
+        self.assertEqual(outcome.status, expiry.UNCLEAR)
+        self.assertIn("feature/b", outcome.evidence)
