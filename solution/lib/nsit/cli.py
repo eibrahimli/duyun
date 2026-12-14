@@ -686,7 +686,7 @@ def _adopt_line(root: Path, target: str, forbid: store.Scope, requires: Tuple[st
     for rec in enforce._records(env.read_state(root)).values():
         source = rec.get("source") if isinstance(rec, dict) else None
         if isinstance(source, str) and source.startswith("%s:" % rel) and source.endswith(" #" + digest) \
-                and rec.get("ended") is not True:
+                and rec.get("ended") is not True and rec.get("stale") is not True:
             raise Refuse("nsit: that line is a clear written rule nsit already enforces as %s; nothing was "
                          "changed." % rec.get("rule_id"))
     if requires and not commands:

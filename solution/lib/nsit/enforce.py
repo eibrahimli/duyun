@@ -272,22 +272,25 @@ def line_present(root: Path, source: str) -> bool:
 
 # ---------------------------------------------------------------- SessionStart
 
-def _unlinked(root: Path, adopted: Sequence[Any]) -> Optional[List[str]]:
-    """IDs of adopted rules whose source line is gone, or None when that can't be told:
-    git listed no instruction file in a repository (a failure looks the same)."""
+def _unlinked(root: Path, adopted: Sequence[Any]) -> Tuple[List[str], bool]:
+    """IDs of adopted rules whose source line is gone, and whether that list is complete.
+    When git lists no instruction file in a repository (a failure looks the same), only
+    rules whose file is gone from disk count, and the others keep their earlier state."""
     from . import similar
     if not adopted:
-        return []
+        return [], True
     listed = set(similar.instruction_files(root))
-    if not listed and env.repo_info(root).is_repo:
-        return None
+    complete = bool(listed) or not env.repo_info(root).is_repo
     out = []
     for rule in adopted:
         m = _SOURCE.match(rule.source.strip())
         rel = similar.normalize_rel(m.group(1)) if m else None
-        if rel not in listed or not line_present(root, rule.source):
+        if complete:
+            if rel not in listed or not line_present(root, rule.source):
+                out.append(rule.id)
+        elif rel is None or not os.path.lexists(os.path.join(str(root), rel)):
             out.append(rule.id)
-    return out
+    return out, complete
 
 
 def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
@@ -297,7 +300,7 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
     except Exception:  # noqa: BLE001 - keep the records found before
         records = None
     adopted = [r for r in store.load(root).rules if r.source]
-    unlinked = _unlinked(root, adopted)
+    unlinked, complete = _unlinked(root, adopted)
     newly = []  # type: List[str]
 
     def fn(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -315,12 +318,17 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
             for key, r in old.items():
                 r = _dict(r)
                 if key not in new and (r.get("block") is True or r.get("ended") is True) and len(new) < MAX_WRITTEN:
-                    new[key] = dict(r, stale=True)
+                    new[key] = {k: r[k] for k in ("rule_id", "source", "block", "ended") if k in r}
+                    new[key]["stale"] = True
             rec[WRITTEN] = new
-        if unlinked is not None:
-            before = {x.lower() for x in _strs(rec.get(UNLINKED))}
-            newly.extend(x for x in unlinked if x.lower() not in before)
-            rec[UNLINKED] = unlinked
+        before = _strs(rec.get(UNLINKED))
+        known = {x.lower() for x in before}
+        now = list(unlinked)
+        if not complete:  # keep what an earlier, complete check found
+            ids = {r.id.lower() for r in adopted}
+            now += [x for x in before if x.lower() in ids and x not in now]
+        newly.extend(x for x in now if x.lower() not in known)
+        rec[UNLINKED] = now
         for k in (WRITTEN, UNLINKED):
             if not rec.get(k):
                 rec.pop(k, None)
@@ -529,27 +537,40 @@ def _ref_exists(root: Path, ref: str) -> bool:
 
 
 def _recheck(root: Path, rule: Any, session: str) -> Optional[Tuple[str, str]]:
-    """Live expiry recheck (git allowed). None only when the rule is clearly still
-    active; an expired rule is ended; anything unclear, or a failure, means remind."""
+    """Live expiry recheck (git allowed). An expired rule is ended. Unclear evidence keeps
+    the rule active (T08), so it may block; only a recheck that failed (git missing or
+    failing, out of time, an error) reminds instead."""
     import time
     from . import expiry
     try:
         state = env.read_state(root)
         git = expiry._Git(Path(root), time.monotonic() + expiry.BUDGET)
         outcome = expiry.evaluate(root, rule, state, session=session, git=git)
-        if outcome.status == expiry.ACTIVE:
-            mine = expiry._obs_of(state, rule.id)
-            expiry._save(root, {rule.id: mine} if mine else {})
-            return None
         if outcome.status == expiry.EXPIRED:
             evidence = outcome.evidence or "its until condition is met"
             if expiry._end(root, rule, evidence):
                 expiry._save(root, {}, [rule.id])
                 return ("expired", evidence)
-            return ("remind", "it has expired, but nsit couldn't move it to history yet")
+            failed = "it has expired, but nsit couldn't move it to history yet"  # type: Optional[str]
+        elif outcome.status == expiry.UNCLEAR and outcome.evidence is None and _git_failed(rule, git):
+            failed = "its end condition couldn't be rechecked"
+        else:
+            failed = None
+        mine = expiry._obs_of(state, rule.id)
+        expiry._save(root, {rule.id: mine} if mine else {})
     except Exception:  # noqa: BLE001 - the recheck failed: remind
         return ("remind", "its end condition couldn't be rechecked")
-    return ("remind", "its end condition may be met; nsit can't tell for sure")
+    return ("remind", failed) if failed else None
+
+
+def _git_failed(rule: Any, git: Any) -> bool:
+    """Whether a recheck that came back unclear did so because git failed or ran out of
+    time, rather than on unclear evidence."""
+    from . import expiry
+    parsed = expiry.parse_until(rule.until)
+    if not parsed or parsed[0] not in ("merged", "exists", "missing"):
+        return False
+    return git.late() or (parsed[0] == "merged" and git.rows() is None)
 
 
 def _still_applies(root: Path, rule: Any, session: str) -> Optional[Tuple[str, str]]:
@@ -666,6 +687,9 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
         blocked = [(r, todo) for r, todo in ready if r not in excused]
         pausing = [r for r, _ in every if r.id not in seen and r not in excused]
         used = [] if blocked or pausing else [r.id for r in excused]
+        # an excused rule whose exception waits for the retry is still denied now, so the
+        # call never runs on a pause that delivery might not get to save
+        held = [r.id for r in excused if r.id not in used and any(r is x for x, _ in ready)]
         left = [x for x in left if not any(_same(x, u) for u in used)]
         if left:
             rec[ALLOWED] = left
@@ -688,13 +712,13 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
             state[KEY] = rec
         # a blocked or excused rule counts as shown, so delivery doesn't pause for it too
         deliver._mark(deliver._track(state), agent, [r.id for r, _ in blocked] + used)
-        box.update(blocked=blocked, used=used)
+        box.update(blocked=blocked, used=used, held=held)
         return state
     try:
         env.update_state(root, change, session=session)
     except (env.Unsafe, ValueError, OSError, RuntimeError):
         box = {"blocked": ready, "used": []}  # nothing saved: no exception is used, and blocks stand
-    blocked, used = box.get("blocked") or [], box.get("used") or []
+    blocked, used, held = box.get("blocked") or [], box.get("used") or [], box.get("held") or []
     for rid in used:  # used up in the session file first, then recorded (data-integrity.md)
         try:
             store.note(root, rid, "one exception approved by the user was used")
@@ -704,6 +728,10 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
                      "enforced again." % rid)
     if blocked:
         return {"decision": "deny", "reason": _block_reason(root, blocked), "context": notes or None}
+    if held:
+        return {"decision": "deny", "context": notes or None, "reason": (
+            "[nsit] Not run yet: the exception the user approved for %s is kept for the retry, once the other "
+            "project rule paused here has been read." % ", ".join(held))}
     if not notes:
         return None
     return {"context": _fit(notes)}

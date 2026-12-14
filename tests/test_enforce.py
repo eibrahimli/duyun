@@ -619,6 +619,9 @@ class ReviewFindingsTest(EnforceCase):
         with mock.patch.object(similar, "instruction_files", return_value=[]):
             self.start()
         self.assertEqual(decision(self.pre("npm install")), "")  # not found: not enforced meanwhile
+        state = (self.mem / ".state" / "state.json").read_text(encoding="utf-8")
+        self.assertIn("stale", state)
+        self.assertNotIn("npm install", state, "a stale record keeps only its flags")
         self.start()
         self.assertEqual(decision(self.pre("npm install")), "deny")
         self.nsit("end", rid, "--reason", "x")
@@ -697,11 +700,63 @@ class ReviewFindingsTest(EnforceCase):
         self.init_repo()
         self.claude_md("# Project", "", AdoptTest.LINE)
         self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
-        with mock.patch.object(similar, "instruction_files", return_value=[]), \
-                mock.patch.object(similar, "is_private", return_value=True):
+        with mock.patch.object(similar, "instruction_files", return_value=[]):
             out = self.start()
         self.assertNotIn("nsit adopt", out.get("systemMessage", ""))
         self.assertEqual(decision(self.pre("make deploy")), "deny")  # still pauses
+
+    def test_a_deleted_only_instruction_file_unlinks_in_a_repo(self) -> None:
+        self.init_repo()
+        self.claude_md("# Project", "", AdoptTest.LINE)
+        self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
+        (self.project / "CLAUDE.md").unlink()
+        self.assertIn("nsit adopt", self.start().get("systemMessage", ""))
+        self.assertEqual(decision(self.pre("make deploy")), "")
+
+    def test_unclear_evidence_keeps_the_rule_blocking(self) -> None:
+        from nsit import expiry
+        self.init_repo()
+        self.temporary_blocking()
+        with mock.patch.object(expiry, "evaluate",
+                               return_value=expiry.Outcome(expiry.UNCLEAR, "nothing proves the merge")):
+            self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_a_git_failure_or_timeout_in_the_recheck_reminds(self) -> None:
+        from nsit import expiry
+        self.init_repo()
+        self.temporary_blocking()
+        with mock.patch.object(expiry, "_refs", return_value=None):
+            out = self.pre("npm install")
+        self.assertEqual(decision(out), "")
+        self.assertIn("couldn't be rechecked", context(out))
+        with mock.patch.object(expiry._Git, "late", return_value=True):
+            self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_the_recheck_saves_its_observations(self) -> None:
+        from nsit import expiry
+        self.init_repo()
+        self.git("branch", "feature")
+        self.temporary_blocking()
+        saved = []
+        real = expiry._save
+
+        def spy(root, ours, ended=()):
+            saved.append((dict(ours), list(ended)))
+            return real(root, ours, ended)
+        with mock.patch.object(expiry, "_save", spy):
+            self.pre("npm install")
+        self.assertTrue(saved and "R-b10c00" in saved[-1][0])
+
+    def test_a_kept_exception_still_denies_when_the_pause_is_not_saved(self) -> None:
+        from nsit import deliver
+        self.rules(self.BLOCKING + "\n" + block("R-de9105", "Deploy through CI", scope="commands `make *`",
+                                                 forbid="commands `make deploy`"))
+        self.start()
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        with mock.patch.object(deliver, "_update", return_value=None):
+            out = self.pre("npm install && make deploy")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("kept for the retry", reason(out))
 
     def test_a_removed_source_line_unlinks_with_a_notice(self) -> None:
         self.claude_md("# Project", "", AdoptTest.LINE)
