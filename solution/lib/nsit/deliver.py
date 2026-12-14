@@ -352,13 +352,11 @@ def _clear_stopped(root: Path, ids: Sequence[str]) -> None:
 
 
 def _rules(root: Path, session: Optional[str]) -> Tuple[List[Any], List[str]]:
-    """Active rules, without another session's `until: session` rules (T08) and rules
-    found to hold a secret (T11)."""
+    """Active rules, without another session's `until: session` rules (T08) and only those
+    the secret sweep lets Claude see (T11)."""
     from . import expiry, store, sweep
     memory = store.load(root)
-    hidden = sweep.withheld(root)
-    return ([r for r in memory.rules if expiry.applies(r, session) and r.id.lower() not in hidden],
-            list(memory.notices))
+    return [r for r in sweep.visible(root, memory.rules) if expiry.applies(r, session)], list(memory.notices)
 
 
 # ---------------------------------------------------------------- SessionStart and prompts

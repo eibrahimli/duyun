@@ -30,11 +30,12 @@ LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
 
 # event -> (handler function, modules that may define it, in call order)
 ROUTES = {
-    "SessionStart": ("on_session_start", ("expiry", "stale", "enforce", "sweep", "deliver")),
-    "UserPromptSubmit": ("on_prompt", ("deliver", "capture")),
+    # sweep first: it decides which rules the others may show (T11)
+    "SessionStart": ("on_session_start", ("sweep", "expiry", "stale", "enforce", "deliver")),
+    "UserPromptSubmit": ("on_prompt", ("sweep", "deliver", "capture")),
     "PreToolUse": ("on_pre_tool", ("enforce", "deliver")),
-    "PostToolUse": ("on_post_tool", ("capture", "deliver", "enforce", "expiry")),
-    "PostToolUseFailure": ("on_failure", ("capture", "deliver")),
+    "PostToolUse": ("on_post_tool", ("sweep", "capture", "deliver", "enforce", "expiry")),
+    "PostToolUseFailure": ("on_failure", ("sweep", "capture", "deliver")),
     "Stop": ("on_stop", ("sweep", "capture")),
     "SessionEnd": ("on_session_end", ("expiry", "deliver")),
 }

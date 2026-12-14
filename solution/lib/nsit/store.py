@@ -821,7 +821,12 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
             os.replace(str(sd / step["prepared_path"]), str(target))
             _checkpoint("replaced")
         _checkpoint("before_clear")
-        env.update_state(root, _clear_pending)
+
+        def done(state: Dict[str, Any]) -> None:
+            from . import sweep
+            _clear_pending(state)
+            sweep.carry(state, steps)  # the text added was checked: a checked file stays checked (T11)
+        env.update_state(root, done)
         return True
 
 

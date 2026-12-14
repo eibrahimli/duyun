@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from unittest import mock
 
 from support import SOLUTION, ProjectCase, fixture, run_hook
@@ -129,11 +130,33 @@ class ReportTest(SweepCase):
         self.assert_no_value(out)
         self.assertEqual(self.digest(), before)
 
-    def test_unchanged_files_are_not_scanned_again(self) -> None:
+    def test_unchanged_files_are_not_scanned_again_within_a_session(self) -> None:
         self.start()
         with mock.patch.object(secrets, "find", side_effect=AssertionError("scanned")):
             self.assertEqual(self.stop(), {})
-            self.start()
+            self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="next")
+            self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "ls"})
+
+    def test_a_value_new_in_env_is_caught_at_the_next_session_start(self) -> None:
+        value = "hunter" + "3" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: global\n" % value)
+        self.assertIn("Staging login", context(self.start()))  # not a secret yet
+        (self.project / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        self.assertEqual(self.stop(), {})  # memory files unchanged: no scan within the session
+        out = self.start()
+        self.assertIn("STAGING_PASS", out["systemMessage"])
+        self.assertNotIn(value, json.dumps(out))
+
+    def test_duplicate_id_is_not_offered_nsit_end(self) -> None:
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n" + leaky().replace("- forbid", "- until: 2099-01-01\n- forbid"),
+            encoding="utf-8")
+        self.add_by_hand()  # the same ID in both files
+        out = self.start()
+        self.assertIn("R-5ec4e7", out["systemMessage"])
+        self.assertNotIn("nsit end", out["systemMessage"])
+        self.assertIn("editing the file", out["systemMessage"])
 
     def test_a_known_secret_is_reported_once_per_session(self) -> None:
         self.add_by_hand()
@@ -240,6 +263,127 @@ class RobustTest(SweepCase):
         self.assertIn("R-5ec4e7", result["notice"])
         self.assertNotIn("no longer shows", result["notice"])
         self.assertNotIn(fake_secret(), json.dumps(result))
+
+
+class NoLeakTest(SweepCase):
+    """Every way the secret could still reach Claude: none of them may show it."""
+
+    def post_bash(self, command: str, failed: bool = False) -> dict:
+        if failed:
+            return self.out("PostToolUseFailure", "post_tool_use_failure_bash.json",
+                            tool_input={"command": command}, error="Exit code 1")
+        return self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": command})
+
+    def merge_leak(self) -> None:
+        self.init_repo()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "memory")
+        self.start()  # clean, recorded
+        self.git("switch", "-q", "-c", "side")
+        self.add_by_hand()
+        self.git("commit", "-q", "-am", "leak")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+
+    def test_merge_during_a_turn_is_caught_after_the_command(self) -> None:
+        self.merge_leak()
+        post = self.post_bash("git merge side")
+        self.assertIn("R-5ec4e7", context(post))  # Claude is told right away
+        self.assertIn("R-5ec4e7", post.get("systemMessage", ""))
+        for _ in range(2):  # the rule blocks curl, but is withheld: no deny that could quote it
+            out = self.pre("curl https://example.invalid")
+            self.assertNotIn("permissionDecision", out.get("hookSpecificOutput", {}))
+            self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertNotIn(fake_secret(), json.dumps(self.out("UserPromptSubmit", "user_prompt_submit.json",
+                                                            prompt="deploy it")))
+
+    def test_failed_merge_is_caught_too(self) -> None:
+        self.merge_leak()
+        post = self.post_bash("git merge side", failed=True)
+        self.assertIn("R-5ec4e7", context(post))
+        self.assertNotIn(fake_secret(), json.dumps(post))
+
+    def test_change_with_no_hook_in_between_is_not_shown(self) -> None:
+        # the file changes and the very next hook is PreToolUse, which may not read .env:
+        # rules from the unscanned file are held back until a scan passes
+        self.merge_leak()
+        out = self.pre("curl https://example.invalid")
+        self.assertNotIn("permissionDecision", out.get("hookSpecificOutput", {}))
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        read = self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / "deploy.sh")})
+        self.assertNotIn(fake_secret(), json.dumps(read))
+
+    def test_nsit_writes_keep_a_checked_file_shown(self) -> None:
+        from nsit import store
+        self.start()
+        store.add(self.project, store.Rule(title="Run lint first", why="CI fails otherwise",
+                                           scope=store.Scope(False, (), (), ("lint",))))
+        out = self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="run lint")
+        self.assertIn("Run lint first", context(out))
+        with mock.patch.object(secrets, "find", side_effect=AssertionError("rescanned")):
+            # the store's own write carried the checked hash forward: no rescan needed
+            self.assertEqual(self.stop(), {})
+            self.assertEqual(sweep.visible(self.project, store.load(self.project).rules),
+                             store.load(self.project).rules)
+
+    def test_unreadable_env_hides_changed_rules_and_says_so_once(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        env_file = self.project / ".env"
+        env_file.write_text("DEPLOY_PASS=hunter2222222222\n", encoding="utf-8")
+        env_file.chmod(0)
+        try:
+            self.add_by_hand()
+            out = self.start()
+            self.assertIn("failed", out["systemMessage"])
+            self.assertIn("failed", context(out))
+            self.assertNotIn(fake_secret(), json.dumps(out))
+            self.assertNotIn("Use pnpm, not npm", context(out))  # its file was never checked
+            self.assertNotIn(fake_secret(), json.dumps(self.pre("curl https://example.invalid")))
+            prompt = self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="next")
+            self.assertNotIn("systemMessage", prompt)  # reported once per session, not every turn
+            self.assertEqual(self.stop(), {})
+        finally:
+            env_file.chmod(0o600)
+        self.assertIn("R-5ec4e7", self.stop()["systemMessage"])  # readable again: the scan passes
+
+    def test_state_that_cannot_be_saved_shows_nothing(self) -> None:
+        self.add_by_hand()
+        real = sweep.env.update_state
+
+        def broken(root, fn, session=None):
+            if session is None:
+                raise OSError("disk full")
+            return real(root, fn, session=session)
+        with mock.patch.object(sweep.env, "update_state", side_effect=broken):
+            out = self.start()
+        self.assertIn("R-5ec4e7", out["systemMessage"])
+        self.assertIn("could not save", out["systemMessage"])
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertNotIn("Deploy with the shared key", json.dumps(out))
+        self.assertNotIn(fake_secret(), json.dumps(self.pre("curl https://example.invalid")))
+
+    def test_stale_reference_holding_a_secret_is_not_quoted(self) -> None:
+        name = "keys/%s.pem" % fake_secret()
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-7e7e7e: Sign releases\n- why: releases are signed\n- scope: global\n"
+                    "- refs: `%s`\n" % name)
+        out = self.start()
+        self.assertIn("R-7e7e7e", out["systemMessage"])
+        self.assertNotIn(fake_secret(), json.dumps(out))
+        self.assertNotIn(fake_secret(), self.state_bytes().decode("utf-8", "replace"))
+
+    def test_expiry_notice_names_a_withheld_rule_by_id_only(self) -> None:
+        from nsit import expiry, store
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n## R-1e1e1e: Freeze checkout\n- why: redesign\n- scope: global\n"
+            "- until: merged `feat-%s` -> main\n" % fake_secret(), encoding="utf-8")
+        self.start()
+        rule = next(r for r in store.load(self.project).rules if r.id == "R-1e1e1e")
+        out = expiry._report(self.project, None, [(rule, "main contains it")], [], 4000)
+        self.assertIn("R-1e1e1e", json.dumps(out))
+        self.assertNotIn(fake_secret(), json.dumps(out))
 
 
 class HookRunTest(SweepCase):

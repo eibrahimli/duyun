@@ -8,7 +8,7 @@ import os
 
 from support import SOLUTION, ProjectCase, fixture, run_hook
 
-from nsit import deliver, env
+from nsit import deliver, env, sweep
 
 SESSION = "00000000-0000-4000-8000-000000000001"
 OTHER = "00000000-0000-4000-8000-000000000002"
@@ -56,6 +56,7 @@ class DeliverCase(ProjectCase):
             (self.mem / "permanent.md").write_text("# Permanent rules\n\n" + permanent, encoding="utf-8")
         if temporary:
             (self.mem / "temporary.md").write_text("# Temporary rules\n\n" + temporary, encoding="utf-8")
+        sweep.on_session_start({}, self.project)  # as SessionStart does before any tool call (T11)
 
     def raw(self, name: str, fixture_name: str, **changes) -> str:
         data = fixture(fixture_name)

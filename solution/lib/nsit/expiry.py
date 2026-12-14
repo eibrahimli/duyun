@@ -676,8 +676,14 @@ def _report(root: Path, session: Optional[str], ended: Sequence[Tuple[Any, str]]
     """Context for Claude within budget characters, and a notice for the user. Each
     partial-evidence notice comes once per session: only those shown are marked, so one
     cut for space comes at a later check."""
+    from . import sweep
     context = []  # type: List[str]
     used = 0
+    # a rule that may hold a secret is named by ID only (T11)
+    shown = {r.id for r in sweep.visible(root, [r for r, _ in list(ended) + list(partial)])}
+
+    def _until_text(rule: Any) -> str:
+        return " ".join(rule.until.split()) if rule.id in shown else "withheld"
 
     def fits(text: str, reserve: int) -> bool:
         return used + len(text) + 2 + reserve <= budget
