@@ -668,6 +668,44 @@ class SecondReview(DeliverCase):
         self.assertIn("2 more rules also apply:", deliver._more_paused(2))
 
 
+# ---------------------------------------------------------------- scenario questions
+
+class ScenarioRegressions(DeliverCase):
+    def test_pnpm_exec_lint_counts(self) -> None:
+        self.rules(block("R-0b1c2d", "Lint before commit", scope="commands `git commit *`",
+                         requires="`pnpm exec lint`"))
+        self.edited()
+        self.ran("pnpm exec lint")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "")
+
+    def test_apostrophes_do_not_hide_a_path(self) -> None:
+        self.rules(block("R-cccccc", "Validate", scope="paths `api/**`; keywords validation"))
+        self.assertIn("R-cccccc", self.context(self.prompt("Can't fix validation in api/x.ts, what's wrong?")))
+
+    def test_apostrophe_and_quoted_path_together(self) -> None:
+        self.rules(block("R-ffffff", "Spaced", scope="paths `api/my file.ts`; keywords validation"))
+        self.assertIn("R-ffffff", self.context(self.prompt("validation doesn't work in 'api/my file.ts' at all")))
+
+    def test_git_add_that_did_not_run_is_not_an_edit(self) -> None:
+        self.rules(LINT)
+        self.ran("make lint")
+        self.ran("true || git add .")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "")
+
+    def test_background_git_add_after_or_is_an_edit(self) -> None:
+        self.rules(LINT)
+        self.ran("make lint")
+        self.out("PostToolUse", "post_tool_use_bash.json",
+                 tool_input={"command": "true || git add .", "run_in_background": True})
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+    def test_git_add_before_or_true_is_an_edit(self) -> None:
+        self.rules(LINT)
+        self.ran("make lint")
+        self.ran("git add . || true")
+        self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

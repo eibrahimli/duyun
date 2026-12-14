@@ -175,7 +175,8 @@ def _keyword_hit(rule: Any, text: str) -> bool:
     return False
 
 
-_QUOTED = re.compile(r"`([^`\n]+)`|\"([^\"\n]+)\"|'([^'\n]+)'")
+# a quoted span starts and ends a word, so the apostrophes in "can't … what's" are no quotes
+_QUOTED = re.compile(r"(?<!\w)(?:`([^`\n]+)`|\"([^\"\n]+)\"|'([^'\n]+)')(?!\w)")
 _BREAK = re.compile(r"[\s()\[\]<>]+")
 _ESCAPED_SPACE = "\x00"
 
@@ -663,9 +664,13 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
     if not found:
         return None
     parts, ok = found
-    if _unfinished(payload):
+    unfinished = _unfinished(payload)
+    if unfinished:
         ok = frozenset()  # started in the background or interrupted: its status proves nothing
-    adds = [i for i, p in enumerate(parts) if _is_git_add(p)]
+    # a git add after || ran only if what came before failed: count it when proven, or
+    # when the status proves nothing either way
+    adds = [i for i, p in enumerate(parts)
+            if _is_git_add(p) and (p.joiner != "||" or i in ok or unfinished)]
     reqs = _requires(_rules(root)[0]) if ok else []
     done = []  # type: List[Tuple[int, List[str]]]
     for i in sorted(ok):
