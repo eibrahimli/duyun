@@ -486,6 +486,37 @@ class AdoptTest(EnforceCase):
         self.assertNotIn(fake_secret(), state)
         self.assertEqual(decision(self.edit("api/x.lock", tool="Write")), "deny")  # the saved scope holds
 
+    def test_a_file_whose_paths_now_hold_a_secret_keeps_the_scope_read_before(self) -> None:
+        def deploy_md(folder: str) -> None:
+            self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "Deploys go through the pipeline.",
+                           rel=".claude/rules/deploy.md")
+        deploy_md("api")
+        self.assertEqual(self.nsit("adopt", ".claude/rules/deploy.md:5", stdin="forbid_path: **/*.lock\n")[0], 0)
+        deploy_md("web")
+        self.start()
+        deploy_md(fake_secret())
+        self.session = OTHER
+        self.start()
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "deny")
+        self.assertEqual(decision(self.edit("api/x.lock", tool="Write")), "")
+
+    def test_an_over_long_path_keeps_the_scope_and_the_rest_of_state(self) -> None:
+        def deploy_md(folder: str) -> None:
+            self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "Deploys go through the pipeline.",
+                           rel=".claude/rules/deploy.md")
+        deploy_md("web")
+        self.claude_md("# Project", "", AdoptTest.LINE)
+        self.assertEqual(self.nsit("adopt", ".claude/rules/deploy.md:5", stdin="forbid_path: **/*.lock\n")[0], 0)
+        self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
+        self.start()
+        deploy_md("d" * 2000)
+        self.claude_md("# Project")  # the other adopted line is gone
+        self.session = OTHER
+        out = self.start()
+        self.assertIn("nsit adopt FILE:LINE", out.get("systemMessage", ""))  # unlinking was still saved
+        self.assertEqual(decision(self.pre("make deploy")), "")
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "deny")
+
     def test_a_failed_check_keeps_the_scope_read_before(self) -> None:
         def deploy_md(folder: str) -> None:
             self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "Deploys go through the pipeline.",

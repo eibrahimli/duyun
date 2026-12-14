@@ -255,7 +255,8 @@ def rescope(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = 
 def _file_globs(root: Path, adopted: Sequence[Any], unlinked: Sequence[str]) -> Optional[Dict[str, List[str]]]:
     """Rule ID -> the path globs its adopted line's file applies to now ([] for the whole
     project), for the rules still linked whose file can be read. Rules whose globs hold a
-    secret are left out; None if the secret check fails."""
+    secret or are too long for state are left out (they keep the scope read before); None
+    if the secret check fails."""
     from . import secrets, similar
     gone = {x.lower() for x in unlinked}
     out = {}  # type: Dict[str, List[str]]
@@ -265,8 +266,9 @@ def _file_globs(root: Path, adopted: Sequence[Any], unlinked: Sequence[str]) -> 
         if rule.id.lower() in gone or rel is None:
             continue
         lines = similar._read_lines(Path(root).resolve(), rel)
-        if lines is not None:
-            out[rule.id] = list(similar._file_scope(rel, lines).paths)
+        paths = list(similar._file_scope(rel, lines).paths) if lines is not None else None
+        if paths is not None and all(env.KINDS["glob"](p) for p in paths):
+            out[rule.id] = paths
     texts = [g for v in out.values() for g in v]
     if not texts:
         return out
@@ -408,8 +410,11 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
             now += [x for x in before if x.lower() in ids and x not in now]
         newly.extend(x for x in now if x.lower() not in known)
         rec[UNLINKED] = now
-        if scopes is not None:
-            rec[SCOPES] = scopes
+        if scopes is not None:  # a rule not read again keeps the scope read before
+            ids = {r.id.lower() for r in adopted} - {x.lower() for x in now}
+            kept = {k: v for k, v in _dict(rec.get(SCOPES)).items() if k.lower() in ids}
+            kept.update(scopes)
+            rec[SCOPES] = kept
         for k in (WRITTEN, UNLINKED, SCOPES):
             if not rec.get(k):
                 rec.pop(k, None)
