@@ -14,7 +14,7 @@ from . import env
 
 if TYPE_CHECKING:  # globs, secrets and similar load only where used: prompts and Stop skip them
     from pathlib import Path
-    from typing import Any, Dict, List, Optional, Sequence, Tuple
+    from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 NUDGE = ("[nsit] This prompt may state a rule, decision, correction or lesson for this project. If it does, "
          "record it now with the never-say-it-twice:remember skill; if it doesn't, ignore this note.")
@@ -50,6 +50,31 @@ _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _BACKGROUND = re.compile(r"(?<![&>|<])&(?![&>])")
 _NEGATED = re.compile(r"(?:^|[;&|(]|\bthen\b|\bdo\b)\s*!\s")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?\Z")
+_LOOP = re.compile(r"(?:^|[;&|(\n]|\bthen\b|\bdo\b)\s*(?:if|while|until|for|case|select)\s", re.M)
+
+# A pipe into one of these passes the output on unchanged in substance (X 2>&1 | tail -30);
+# all but head keep its end, where failures are reported.
+_FILTERS = frozenset({"tail", "head", "cat", "tee"})
+_KEEP_END = frozenset({"tail", "cat", "tee"})
+# Executables that always print a _MARKS marker when they fail, so a piped run whose kept
+# end shows none succeeded. npm, for one, prints nothing when a script exits non-zero.
+_ALWAYS_MARKED = frozenset({"make"})
+MAX_OUTPUT = 20000      # characters read from the end of each output stream
+# Failure markers a piped command leaves in its output, with the executable they name
+# ("" when the marker names it in its first group) and the exit code (an int, or "" to
+# read it from the first group). make exits 2 whatever the recipe's own code was.
+_MARKS = (
+    # make: "make: *** [t] Error 1", "Makefile:2: *** ENV is not set.  Stop." ($(error) and
+    # parse errors), after output with no final newline ("oopsmake: ***"), and BSD make's
+    # "*** Error code 1" and lone "Stop.": anywhere in a line, whatever comes before
+    (re.compile(r"\*\*\* [^\n]*?(?:\bError(?: code)? \d+|Stop\.)"), "make", 2),
+    (re.compile(r"^Stop\.$", re.M), "make", 2),
+    (re.compile(r"^npm (?:error|ERR!) ", re.M), "npm", 1),
+    (re.compile(r"^\s*ERR_PNPM_[A-Z_]+", re.M), "pnpm", 1),
+    (re.compile(r"^error Command failed with exit code (\d+)", re.M), "yarn", ""),
+    (re.compile(r"^(?:[\w./-]+: )?(?:line \d+: )?([\w.+-]+): command not found$", re.M), "", 127),
+    (re.compile(r"command not found: ([\w.+-]+)$", re.M), "", 127),
+)
 
 # Parts that don't do the job themselves.
 _SKIP = frozenset({"cd", "pushd", "popd", "export", "set", "unset", "source", ".", "true", ":", "echo",
@@ -125,7 +150,8 @@ def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str]
     """(words, folder) of the commands that do the job, or None when the command's exit
     status doesn't prove each one's: only commands joined by ``&&`` count, with no ``||``,
     ``;``, pipe, background ``&``, ``!``, if/while or ``$( )``. cd, echo and the like are
-    left out. The folder is None where a cd made it unknown."""
+    left out. The folder is None where a cd made it unknown. Assignments before a command
+    come after its words (``ENV=test make test`` as ``make test ENV=test``)."""
     from . import globs
     parts = globs.command_parts(command, cwd)
     shell = _shell_text(command)
@@ -141,8 +167,84 @@ def _commands(command: str, cwd: Optional[str]) -> Optional[List[Tuple[List[str]
         if words[0] == "eval" or (words[0] in globs.SHELLS and any(
                 w.startswith("-") and "c" in w[1:] for w in words[1:2])):
             continue  # the script it runs is parsed as its own parts
-        out.append((words, p.folder))
+        out.append((words + list(p.env), p.folder))
     return out
+
+
+def _piped(command: str, cwd: Optional[str]) -> Optional[Tuple[List[Tuple[List[str], Optional[str]]], bool]]:
+    """(words, folder) of the jobs in a command with a pipe that only passes output on
+    (``make test 2>&1 | tail -30; cat Makefile``): parts joined by ``&&``, ``;`` or a pipe
+    into tail, head, cat or tee, with no ``||``, background ``&``, ``!``, loop or ``$( )``.
+    None for anything else; else (jobs, whether Claude Code saw the output's end: every
+    filter keeps it and no redirect sends output to a file). Its exit status proves
+    nothing; its output may (T12)."""
+    from . import globs
+    parts = globs.command_parts(command, cwd)
+    shell = _shell_text(command)
+    if (not parts or not any(p.joiner == "|" for p in parts) or _BACKGROUND.search(shell)
+            or _NEGATED.search(shell) or _LOOP.search(shell)):
+        return None
+    out, keeps_end = [], True
+    for p in parts:
+        words = list(p.words)
+        if any(_hides(op, target) for op, target in p.redirects):
+            keeps_end = False  # its output went to a file: what Claude Code saw proves nothing
+        if p.joiner not in (None, "&&", ";", "|") or any(globs.SUBSTITUTED in w for w in words):
+            return None
+        if p.joiner == "|":
+            if not words or words[0] not in _FILTERS:
+                return None
+            keeps_end = keeps_end and words[0] in _KEEP_END
+            continue
+        if not words or words[0] in _SKIP:
+            continue
+        if words[0] == "eval" or (words[0] in globs.SHELLS and any(
+                w.startswith("-") and "c" in w[1:] for w in words[1:2])):
+            return None
+        out.append((words + list(p.env), p.folder))
+    return out, keeps_end
+
+
+def _hides(op: str, target: str) -> bool:
+    """Whether a redirect sends stdout or stderr somewhere Claude Code doesn't see: anything
+    that writes, except one standard stream into the other (2>&1, >&2)."""
+    if op.startswith("<"):
+        return False  # input, heredocs included
+    return not (op.endswith("&") and target in ("1", "2"))
+
+
+def _output(payload: Dict[str, Any]) -> Optional[str]:
+    """The end of a finished Bash call's stdout and stderr, or None (background, interrupted)."""
+    resp = payload.get("tool_response")
+    tool_input = payload.get("tool_input")
+    if not isinstance(resp, dict) or resp.get("interrupted") is True or resp.get("backgroundTaskId") or (
+            isinstance(tool_input, dict) and tool_input.get("run_in_background") is True):
+        return None
+    texts = [resp.get(k) for k in ("stdout", "stderr")]
+    return "\n".join(t[-MAX_OUTPUT:] for t in texts if isinstance(t, str))
+
+
+def _whole(payload: Dict[str, Any]) -> bool:
+    """Whether _output read all of the output (nothing cut from the front)."""
+    resp = payload.get("tool_response")
+    return isinstance(resp, dict) and all(
+        not isinstance(resp.get(k), str) or len(resp[k]) <= MAX_OUTPUT for k in ("stdout", "stderr"))
+
+
+def _failed_jobs(jobs: Sequence[Tuple[List[str], Optional[str]]],
+                 output: str) -> Tuple[Set[str], List[Tuple[List[str], Optional[str], int]]]:
+    """(the executables the output shows failing, the jobs it pins a failure on, with exit
+    codes). A marker counts only when exactly one job is the executable it names."""
+    seen, out = set(), []  # type: Set[str], List[Tuple[List[str], Optional[str], int]]
+    for pattern, exe, code in _MARKS:
+        for m in pattern.finditer(output):
+            name = m.group(1) if exe == "" else exe
+            seen.add(name)
+            status = int(m.group(1)) if code == "" else code
+            hits = [j for j in jobs if j[0][0] == name]
+            if len(hits) == 1 and not any(hits[0][0] is f[0] for f in out):
+                out.append((hits[0][0], hits[0][1], status))  # type: ignore[arg-type]
+    return seen, out
 
 
 def _job(words: Sequence[str]) -> Tuple[str, Optional[str], List[str]]:
@@ -203,15 +305,20 @@ def _record(command: str, error: str, cwd: Optional[str],
             root: Path) -> Optional[Tuple[Tuple[str, int, Optional[str]], Dict[str, Any]]]:
     """The failure's signature and its stored record, or None when it is unclear or the
     secret check fails. A command holding a secret keeps only the signature (never a fix)."""
-    from . import secrets
     m = _EXIT.match(error or "")
     cands = _commands(command, cwd) if m else None
     if not cands or len(cands) != 1:
         return None
-    words, folder = cands[0]
+    return _record_job(cands[0][0], cands[0][1], int(m.group(1)), root)  # type: ignore[union-attr]
+
+
+def _record_job(words: Sequence[str], folder: Optional[str], code: int,
+                root: Path) -> Optional[Tuple[Tuple[str, int, Optional[str]], Dict[str, Any]]]:
+    """_record for one failed job whose words and exit code are known."""
+    from . import secrets
     exe = words[0]
     arg = words[1] if len(words) > 1 and _WORD.match(words[1]) else None
-    sig = (exe, int(m.group(1)), arg)  # type: ignore[union-attr]
+    sig = (exe, code, arg)
     verdict = secrets.check([" ".join(words)], root)
     if verdict.status == secrets.FAILED:
         return None
@@ -386,15 +493,48 @@ def _edited_hash(payload: Dict[str, Any], root: Path) -> Optional[str]:
     return _hash("path", rel) if rel is not None and similar.is_instruction(rel) else None
 
 
+def _piped_result(payload: Dict[str, Any], bash: Optional[Tuple[str, Optional[str]]], proven: Any,
+                  root: Path, session: str, prompt: Optional[str],
+                  agent: str) -> Tuple[bool, Optional[List[Tuple[List[str], Optional[str]]]]]:
+    """For a piped command (_piped): record the failures its output pins on its jobs.
+    (handled, jobs proven to succeed): handled is True when it was such a command. A job
+    counts as succeeded only when it always prints a failure marker (make), every filter
+    keeps the output's end, the whole output was read and it shows no failure of that
+    executable."""
+    if bash is None or proven is not None:
+        return False, None
+    found = _piped(*bash)
+    jobs, keeps_end = found if found else ([], False)
+    output = _output(payload) if jobs else None
+    if not jobs or output is None:
+        return bool(jobs), None
+    seen, failed = _failed_jobs(jobs, output)
+    records = []
+    for words, folder, code in failed:
+        found = _record_job(words, folder, code, root)
+        if found is not None:
+            records.append(dict(found[1], agent_hash=agent))
+    if records:
+        def change(cap: Dict[str, Any]) -> None:
+            failures = cap.get("failures") if isinstance(cap.get("failures"), list) else []
+            cap["failures"] = (failures + records)[-MAX_FAILURES:]
+        _save(root, session, prompt, change)
+    trusted = [j for j in jobs if j[0][0] in _ALWAYS_MARKED and j[0][0] not in seen]
+    return True, (trusted if trusted and keeps_end and _whole(payload) else None)
+
+
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     session = _session(payload)
     if session is None:
         return None
     prompt = _prompt(payload)
+    agent = _agent(payload)
+    bash = _bash(payload)
+    proven = _commands(*bash) if bash is not None else None  # parsed once
+    piped, passed = _piped_result(payload, bash, proven, root, session, prompt, agent)
     cap = _current(env.read_state(root, session), prompt)
     if not (cap.get("cue") or cap.get("fix") or cap.get("failures")):
         return None
-    agent = _agent(payload)
     if payload.get("tool_name") in _EDITS:
         # a later success is the edit's doing, not another command's
         mine = any(isinstance(f, dict) and f.get("agent_hash") == agent for f in cap.get("failures") or [])
@@ -409,11 +549,11 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
                     c["proposed_hashes"] = []
             _save(root, session, prompt, edited)
         return None
-    bash = _bash(payload)
-    commands = _commands(*bash) if bash is not None else None
+    commands = passed if piped else proven
     if not commands:
         return None  # nothing ran for certain
-    kinds = {_nsit(words) for words, _ in commands} - {None}
+    # an nsit write counts only with a proven status: a refused `nsit add | tail` saved nothing
+    kinds = set() if piped else {_nsit(words) for words, _ in commands} - {None}
     if kinds:
         if cap.get("cue") or cap.get("fix"):
             def wrote(c: Dict[str, Any]) -> None:

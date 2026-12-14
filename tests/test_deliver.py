@@ -710,6 +710,86 @@ class ScenarioRegressions(DeliverCase):
         self.assertEqual(self.decision(self.bash("git commit -m x")), "deny")
 
 
+class WhyEndsItsSentence(DeliverCase):
+    """T12 end-to-end: "Why: CI rejects lint errors To keep it: ..." ran two sentences together."""
+
+    def test_why_without_full_stop_gets_one(self) -> None:
+        self.rules(block("R-aaaaab", "Lint first", why="CI rejects lint errors",
+                         scope="keywords lint", forbid="commands `make deploy`"))
+        self.assertIn("Why: CI rejects lint errors. To keep it:", self.context(self.prompt("fix lint")))
+
+    def test_why_with_full_stop_keeps_one(self) -> None:
+        self.rules(block("R-aaaaac", "Lint first", why="CI rejects lint errors.", scope="keywords lint"))
+        text = self.context(self.prompt("fix lint"))
+        self.assertIn("Why: CI rejects lint errors.", text)
+        self.assertNotIn("errors..", text)
+
+
+# ---------------------------------------------------------------- T12: staging files Claude edited
+
+class StagingEditedFiles(DeliverCase):
+    """T12 end-to-end: edit, lint, `git add FILE && git commit` was blocked forever, because
+    every git add counted as an edit. Staging only files Claude edited with its own tools
+    adds nothing new; anything else staged still counts (O4)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.rules(LINT)
+        self.edited("src/a.ts")
+        self.ran("make lint")
+
+    def paused(self, command: str) -> bool:
+        # a fresh agent each time: a pause shows the rule, and a shown rule pauses no more (D3)
+        self.agents = getattr(self, "agents", 0) + 1
+        return self.decision(self.bash(command, agent_id="a%d" % self.agents)) == "deny"
+
+    def test_separate_git_add_of_edited_file(self) -> None:
+        self.ran("git add src/a.ts")
+        self.assertFalse(self.paused("git commit -m x"))
+
+    def test_git_add_of_edited_file_in_the_same_chain(self) -> None:
+        self.assertFalse(self.paused("git add src/a.ts && git commit -m x"))
+
+    def test_other_spellings_of_the_edited_file(self) -> None:
+        self.ran("git add ./src/a.ts")
+        self.ran("git add -- '%s'" % (self.project / "src" / "a.ts"))
+        self.ran("cd src && git add a.ts")
+        self.assertFalse(self.paused("git commit -m x"))
+
+    def test_file_not_edited_by_claude_still_counts(self) -> None:
+        self.assertTrue(self.paused("git add src/a.ts src/b.ts && git commit -m x"))
+        self.ran("git add src/b.ts")
+        self.assertTrue(self.paused("git commit -m x"))
+
+    def test_broad_or_unclear_adds_still_count(self) -> None:
+        for add in ("git add .", "git add -A", "git add -u", "git add src", "git add 'src/*.ts'",
+                    "git add -p src/a.ts", "git add $F", "git add"):
+            self.assertTrue(self.paused(add + " && git commit -m x"), add)
+
+    def test_edit_after_lint_still_pauses(self) -> None:
+        self.edited("src/a.ts")
+        self.assertTrue(self.paused("git add src/a.ts && git commit -m x"))
+
+    def test_failed_add_of_edited_file_is_not_an_edit(self) -> None:
+        self.failed("git add src/a.ts && git commit -m x")
+        self.assertFalse(self.paused("git commit -m x"))
+
+    def test_failed_broad_add_still_counts(self) -> None:
+        self.failed("git add . && git commit -m x")
+        self.assertTrue(self.paused("git commit -m x"))
+
+    def test_piped_lint_is_not_credited_and_the_reason_says_so(self) -> None:
+        self.edited("src/a.ts")
+        self.ran("make lint 2>&1 | tail -20")
+        reason = self.reason(self.bash("git commit -m x", agent_id="a-pipe"))
+        self.assertIn("not piped", reason)
+
+    def test_state_keeps_no_path(self) -> None:
+        state = (self.project / ".claude" / "project-memory" / ".state")
+        text = "".join(p.read_text(encoding="utf-8") for p in state.glob("*.json"))
+        self.assertNotIn("a.ts", text)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

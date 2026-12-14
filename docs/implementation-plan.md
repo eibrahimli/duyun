@@ -14,7 +14,7 @@
 - **No silent changes:** existing content and history are never rewritten silently. `replace`, `end` and `allow` are the only ways to replace, end or suspend a rule, and each needs the user's approval (O1).
 - **Private instruction files** are excluded from reading, editing and enforcement (O2). The secret gate still checks the new text Claude is about to write into one, without opening the file (R1).
 - **Blocking needs clear evidence:** the action parsed cleanly, and it is a breaking action of a rule that is still active and relevant.
-- **Errors and speed:** hooks fail open (exit 0, no output), but the secret gates fail closed. Invalid UTF-8 in payloads, files or git output never crashes anything. `PreToolUse` makes no git calls and reads no `.env`, except when checking an edit to an instruction file or rechecking expiry before a block.
+- **Errors and speed:** hooks fail open (exit 0, no output), but the secret gates fail closed. Invalid UTF-8 in payloads, files or git output never crashes anything. `PreToolUse` makes no git calls and reads no `.env` contents, except when checking an edit to an instruction file or rechecking expiry before a block. It may list `.env` files and check their names and metadata (size, times, inode) to see whether one is new or changed since the last secret scan, without opening them.
 - **Context limits:** 8,000 characters at `SessionStart`, 4,000 in other hooks (Claude Code's own limit is 10,000).
 - **Memory files** change only through `store`, which `nsit` drives. Claude's Edit, Write and shell writes on them are denied (D8). Memory, state and lock files are never opened through symlinks.
 

@@ -2,7 +2,8 @@
 
 Four detectors, in this order (a later one skips text an earlier one already flagged):
 
-1. known formats: provider keys, private key blocks, JWTs, URLs with a password;
+1. known formats: provider keys, private key blocks, JWTs, URLs with a password, and
+   passwords given as command-line options (mysql -pPW, curl -u user:PW);
 2. a value after a word such as password, PIN or token (by context);
 3. high-entropy tokens and long hex strings that aren't git objects;
 4. values from the project's ``.env`` files, read fresh on each call and kept in memory only.
@@ -48,6 +49,28 @@ KNOWN = (
 # empty (redis://:password@host).
 URL_CREDS = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^/\s:@]*:(?P<val>[^/\s@]+)@")
 BEARER = re.compile(r"\b[Bb]earer +(?P<val>[A-Za-z0-9._~+/-]{20,})")
+
+# ---------------------------------------------------------------- password options (T12)
+
+# A password typed on a command line (a pasted connection command): the program, then in
+# the same command (no newline, |, ; or &) the option that takes it. Case matters: -P is
+# a port. An option with nothing attached (mysql -p, curl -u admin) asks for the password.
+_SEG = r"[^\n|;&]{0,300}?"  # bounded: one long line of "curl curl curl ..." stays linear
+_OPT_VAL = r"(?P<val>'[^'\n]+'|\"[^\"\n]+\"|[^\s'\"]+)"
+PASSWORD_OPTIONS = (
+    # mysql family: -pVALUE attached (-p alone prompts; mysql -p shop names a database)
+    re.compile(r"\b(?:mysql|mariadb)[\w-]*" + _SEG + r"(?<=\s)-p" + _OPT_VAL),
+    re.compile(r"\bsshpass\b" + _SEG + r"(?<=\s)-p\s*" + _OPT_VAL),
+    re.compile(r"\bredis-cli\b" + _SEG + r"(?<=\s)-a\s+" + _OPT_VAL),
+    re.compile(r"\b(?:mongosh|mongo|mongodump|mongorestore|mongoexport|mongoimport)\b" + _SEG
+               + r"(?<=\s)-p\s+" + _OPT_VAL),
+    re.compile(r"\bdocker\s+login\b" + _SEG + r"(?<=\s)-p\s+" + _OPT_VAL),
+    # user:password for HTTP clients (docker -u 1000:1000 is a uid:gid)
+    re.compile(r"\b(?:curl|wget|http|https|xh)\b" + _SEG
+               + r"(?<=\s)(?:-u\s*|--user[= ]\s*)['\"]?[^\s:'\"]*:(?P<val>[^\s'\"]+)"),
+    # any program: --password VALUE, --pass=VALUE, --passwd, --http-password, ...
+    re.compile(r"(?<![\w-])--(?:[a-z]+-)?pass(?:word|wd)?(?![\w-])(?:=|[ \t]+)" + _OPT_VAL),
+)
 
 # ---------------------------------------------------------------- by context
 
@@ -202,6 +225,8 @@ def _scan_text(text: str, root: Union[str, Path, None],
     for m in BEARER.finditer(text):
         if not _wordy(m.group("val")):
             add(m.start("val"), m.end("val"), "bearer token")
+    for start, end in _option_hits(text):
+        add(start, end, "password option")
     for start, end, reason in _keyword_hits(text):
         add(start, end, reason)
     for start, end, reason in _entropy_hits(text, root, cache):
@@ -211,6 +236,19 @@ def _scan_text(text: str, root: Union[str, Path, None],
         for m in pattern.finditer(text):
             add(m.start(), m.end(), ".env key " + keys[m.group()])
     return hits
+
+
+def _option_hits(text: str) -> Iterable[Tuple[int, int]]:
+    """Passwords given as command-line options; variables, substitutions and placeholders
+    (-p$MYSQL_PWD, --password=$(cat f), -u admin:<password>) are not values."""
+    for pattern in PASSWORD_OPTIONS:
+        for m in pattern.finditer(text):
+            raw = m.group("val")
+            value, _quote = _unwrap(raw)
+            if value is None or value.startswith("$") or _harmless(value):
+                continue
+            offset = m.start("val") + raw.find(value)
+            yield offset, offset + len(value)
 
 
 def _keyword_hits(text: str) -> Iterable[Tuple[int, int, str]]:

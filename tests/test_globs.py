@@ -196,6 +196,12 @@ class CommandParts(unittest.TestCase):
         abs_parts = self.parts("cd web && npm install", "/p/root")
         self.assertEqual(abs_parts[1].folder, "/p/root/web")
 
+    def test_assignments_before_the_command_are_kept_apart(self) -> None:
+        # T12: capture tells `ENV=test make test` from `make test`
+        part = globs.command_parts("ENV=test A=1 make test", ".")[0]
+        self.assertEqual((part.words, part.env), (["make", "test"], ("ENV=test", "A=1")))
+        self.assertEqual(globs.command_parts("make test", ".")[0].env, ())
+
     def test_joiners(self) -> None:
         parts = self.parts("a || b; c | d && e\nf & g |& h")
         self.assertEqual([p.joiner for p in parts], [None, "||", ";", "|", "&&", ";", ";", "|"])

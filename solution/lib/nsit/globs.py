@@ -24,11 +24,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any, FrozenSet, List, Optional, Pattern, Set, Tuple, Union
 
-Part = namedtuple("Part", "words joiner folder needs redirects", defaults=((),))
+Part = namedtuple("Part", "words joiner folder needs redirects env", defaults=((), ()))
 Part.__doc__ = ("words: unquoted words, the executable's file name first; joiner: &&, ||, ;, | "
                 "or None; folder: working folder after any cd (None when unknown); needs: "
                 "indices of earlier parts that succeeded whenever this one runs; redirects: (operator, "
-                "target) pairs in order, heredoc delimiters included")
+                "target) pairs in order, heredoc delimiters included; env: VAR=value words before the "
+                "executable, kept out of words")
 
 MAX_DEPTH = 3
 MAX_COMMAND = 1024 * 1024
@@ -693,13 +694,16 @@ def _redirects(tokens: List[List[Any]]) -> Tuple[Tuple[str, str], ...]:
     return tuple((t[0], tokens[k + 1][0]) for k, t in enumerate(tokens) if t[1] == "r")
 
 
-def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], ...]]:
-    """Words of one command, without assignments, wrappers or redirects; and its redirects."""
+def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], ...], Tuple[str, ...]]:
+    """Words of one command, without assignments, wrappers or redirects; its redirects; and
+    the assignments before it."""
     toks = [t for t in tokens if t[1] == "w"]
     i, split = 0, True
+    env = []  # type: List[str]
     while i < len(toks):
         text, kind, qpos = toks[i]
         if _is_assignment(text, qpos):
+            env.append(text)
             i += 1
             continue
         if qpos == len(text) and text in KEYWORDS:
@@ -716,7 +720,7 @@ def _words(tokens: List[List[Any]]) -> Tuple[List[str], Tuple[Tuple[str, str], .
     words = [t[0] for t in toks[i:]]
     if words:
         words[0] = _basename(words[0])
-    return words, _redirects(tokens)
+    return words, _redirects(tokens), tuple(env)
 
 
 def _inline_script(words: List[str]) -> Optional[str]:
@@ -854,9 +858,9 @@ def _flatten(seq: List[Tuple[Optional[str], Any]], depth: int, folder: Optional[
                 folder = None if joiner == "||" else after
             fail_here = None if moved else here
         else:
-            words, redirects = _words(item.tokens)
+            words, redirects, env = _words(item.tokens)
             own = needs | {len(out)}
-            out.append(Part(words, joiner, here, tuple(sorted(needs)), redirects))
+            out.append(Part(words, joiner, here, tuple(sorted(needs)), redirects, env))
             later.extend((sub, d, here, needs) for sub, d in item.subs)
             script = _inline_script(words)
             if script is not None:

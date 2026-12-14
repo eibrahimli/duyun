@@ -27,7 +27,7 @@ from . import __version__, enforce, env, expiry, globs, secrets, similar, store
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import IO, Callable, Dict, List, Optional, Sequence, Tuple, Union
+    from typing import IO, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 MAX_STDIN = 64 * 1024
 MAX_ITEMS = 20
@@ -448,6 +448,13 @@ def _hidden(memory: store.Memory) -> Tuple[str, ...]:
     return tuple(r.id for r in memory.rules if not expiry.applies(r, session))
 
 
+def _others(memory: store.Memory) -> Set[str]:
+    """IDs `list` and `similar` leave out: inside a Claude Code session, other sessions'
+    `until: session` rules (T12). The user's own terminal, with no session ID, sees all."""
+    return {r.id.lower() for r in memory.rules} & {i.lower() for i in _hidden(memory)} \
+        if os.environ.get(expiry.SESSION_VAR) else set()
+
+
 def _hold_session(root: Path, rule: store.Rule) -> None:
     """Make sure the session file of a new `session` rule exists: a rule whose session
     file is gone counts as ended (T08). SessionStart creates it; this covers a session
@@ -723,6 +730,8 @@ def _cmd_list(root: Path, args: Sequence[str]) -> int:
     memory = store.load(root)
     for notice in memory.notices:
         _write(notice)
+    others = _others(memory)
+    memory = memory._replace(rules=enforce.rescope(root, [r for r in memory.rules if r.id.lower() not in others]))
     written = [r for r in enforce.with_written(root, memory.rules) if r.kind == "written"]
     if not memory.rules and not written:
         _write("nsit: no rules yet.")
@@ -766,7 +775,8 @@ def _cmd_similar(root: Path, args: Sequence[str]) -> int:
     text = _one_line(" ".join(args))
     if not text:
         raise Usage("usage: nsit similar TEXT")
-    found = similar.find(root, text, store.Scope(True))
+    others = _others(store.load(root))
+    found = [c for c in similar.find(root, text, store.Scope(True)) if c.source.lower() not in others]
     if not found:
         _write("nsit: nothing similar found.")
         return 0

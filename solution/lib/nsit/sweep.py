@@ -4,9 +4,11 @@ there, and never rewrite them (D6).
 The sweep runs at SessionStart, UserPromptSubmit, Stop and after each Bash call
 (succeeded or failed), so a secret that a `git merge` or `git pull` brings in is caught
 before the next tool call. The other events scan only when a memory file's bytes or a
-`.env` file's metadata changed since the last successful scan. SessionStart walks the
-project for .env files and always scans; later events stat only the .env files it found
-and any at the root, so a new .env in a subfolder waits for the next session.
+`.env` file's metadata changed since the last successful scan. Each run walks the project
+for .env files (as every secret check does), so a .env created mid-session, in any folder
+secrets reads, is caught at the next prompt, Stop, or Bash, Edit or Write call;
+SessionStart always scans. ``split`` walks too, reading names and metadata only, never
+values: until a scan of a new or changed .env is saved, its memory files show no rule.
 
 What Claude may see is decided by ``visible``, which fails closed: a rule is shown or
 enforced only if its file still has the hash of the last successful scan and the rule
@@ -70,10 +72,8 @@ def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = No
     secret = withheld(root, state)
     current = _hashes(root, store.ACTIVE) if hashes is None else hashes
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
-    known = rec.get("env_paths")
-    paths = [p for p in known if isinstance(p, str)] if isinstance(known, list) else []
-    if ok and rec.get("env_hash") != _env_hash(root, paths):
-        ok = set()  # a .env file changed since the last scan: any rule may now hold one of its values
+    if ok and (rec.get("env_hash") is None or rec.get("env_hash") != _env_hash(root)):
+        ok = set()  # a .env file is new or changed since the last scan: any rule may now hold one of its values
     shown, held = [], []
     for r in rules:
         if r.id.lower() in secret:
@@ -133,35 +133,22 @@ def _hashes(root: Path, names: Sequence[str]) -> Dict[str, str]:
     return {n: store._hash(data) for n, data in (_read(root, names) or {}).items()}
 
 
-def _env_paths(root: Path) -> List[str]:
-    """Every .env file secrets reads, relative to root (the full walk: SessionStart only)."""
+def _env_hash(root: Path) -> Optional[str]:
+    """A fingerprint of every .env file secrets reads, from names and metadata only (never
+    values): path, size, mtime, ctime and inode. None if the project can't be listed, so
+    callers fail closed: an empty fingerprint would match a project with no .env yet."""
     from . import secrets
     try:
-        return sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
+        paths = sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
     except OSError:
-        return []
-
-
-def _env_hash(root: Path, paths: Sequence[str]) -> str:
-    """A fingerprint of the .env files, from metadata only (never values): the known
-    paths and any .env file at the root, by size, mtime and inode."""
-    from . import secrets
-    names = set(paths)
-    try:
-        with os.scandir(str(root)) as entries:
-            for e in entries:
-                if ((e.name == ".env" or e.name.startswith(".env.")) and not e.name.endswith(secrets.ENV_SKIP_SUFFIXES)
-                        and not e.is_symlink()):
-                    names.add(e.name)
-    except OSError:
-        pass
+        return None
     meta = []
-    for rel in sorted(names):
+    for rel in paths:
         try:
             st = os.lstat(os.path.join(str(root), rel))
-            meta.append((rel, st.st_size, st.st_mtime_ns, st.st_ino))
+            meta.append((rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
         except OSError:
-            meta.append((rel, None, None, None))
+            meta.append((rel, None, None, None, None))
     return "sha256:" + hashlib.sha256(repr(meta).encode("utf-8", "surrogateescape")).hexdigest()
 
 
@@ -254,9 +241,10 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return None
     hashes = {n: store._hash(data) for n, data in raw.items()}
     rec = _record(env.read_state(root))
-    known = rec.get("env_paths")
-    paths = _env_paths(root) if start or not isinstance(known, list) else [p for p in known if isinstance(p, str)]
-    env_hash = _env_hash(root, paths)
+    env_hash = _env_hash(root)
+    if env_hash is None:  # the project can't be listed for .env files: the check can't run
+        sid = payload.get("session_id")
+        return _failed(root, sid if isinstance(sid, str) and env._SESSION_ID.match(sid) else None, hashes)
     if not start and rec.get("checked_hash_by_path") == hashes and rec.get("env_hash") == env_hash:
         return None  # nothing changed: neither the memory files nor the .env files
     try:
@@ -268,7 +256,7 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
 
     def change(state: Dict[str, Any]) -> Dict[str, Any]:
         state[KEY] = {"checked_hash_by_path": hashes, "secret_ids": ids, "hit_count": len(hits),
-                      "env_hash": env_hash, "env_paths": paths}
+                      "env_hash": env_hash}
         return state
     try:
         env.update_state(root, change)

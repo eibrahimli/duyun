@@ -163,13 +163,38 @@ class ReportTest(SweepCase):
         self.assertIn("STAGING_PASS", out["systemMessage"])
         self.assertNotIn(value, json.dumps(out))
 
-    def test_a_new_nested_env_file_waits_for_the_next_session(self) -> None:
+    def test_a_new_nested_env_file_is_caught_within_the_session(self) -> None:
         value = "hunter" + "5" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        (self.project / "server" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
+        prompt = self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in")
+        self.assertIn("API_PASS", prompt["systemMessage"])
+        self.assertIn("R-e5e5e5", context(prompt))
+        self.assertNotIn(value, json.dumps(prompt))
+        read = self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / "server" / "app.py")})
+        self.assertNotIn(value, json.dumps(read))
+        self.assertEqual(self.stop(), {})  # reported once
+
+    def test_a_path_rule_is_shown_before_its_value_reaches_a_nested_env(self) -> None:
+        value = "hunter" + "7" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        read = self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / "server" / "app.py")})
+        self.assertIn(value, context(read))  # the control: not a secret yet
+
+    def test_a_nested_env_file_made_by_a_tool_is_caught_after_it(self) -> None:
+        value = "hunter" + "6" * 10
         self.env_rule(value)
-        (self.project / "api").mkdir()
-        (self.project / "api" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
-        self.assertEqual(self.stop(), {})  # only the root is listed between sessions
-        out = self.start()
+        (self.project / "server").mkdir()
+        (self.project / "server" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
+        out = self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "touch server/.env"})
         self.assertIn("API_PASS", out["systemMessage"])
         self.assertNotIn(value, json.dumps(out))
 
@@ -488,6 +513,79 @@ class QuestionsTest(SweepCase):
         self.assertIn("could not save", out["systemMessage"])
         for o in [out] + later:
             self.assertNotIn(value, json.dumps(o))
+
+    def test_nested_env_value_with_state_unsaved_at_session_start(self) -> None:
+        value = "hunter" + "8" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e8e8e8: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        (self.project / "server" / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        real = sweep.env.update_state
+
+        def broken(root, fn, session=None):
+            if session is None:
+                raise OSError("disk full")
+            return real(root, fn, session=session)
+        read = {"file_path": str(self.project / "server" / "app.py")}
+        with mock.patch.object(sweep.env, "update_state", side_effect=broken):
+            out = self.start()
+            later = [self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read),
+                     self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in"),
+                     self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)]
+        self.assertIn("could not save", out["systemMessage"])
+        for o in [out] + later:
+            self.assertNotIn(value, json.dumps(o))
+
+    def path_rule(self, value: str) -> dict:
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e9e9e9: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir(exist_ok=True)
+        return {"file_path": str(self.project / "server" / "app.py")}
+
+    def test_an_unlistable_project_hides_rules_until_a_scan_passes(self) -> None:
+        value = "hunter" + "9" * 10
+        read = self.path_rule(value)
+        self.start()  # no .env yet: the saved fingerprint is that of no files
+        (self.project / "server" / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        real = os.scandir
+        top = os.path.realpath(str(self.project))
+
+        def unlistable(path=".", *a, **kw):
+            if os.path.realpath(os.fspath(path)) == top:
+                raise PermissionError("flaky")
+            return real(path, *a, **kw)
+        with mock.patch.object(os, "scandir", unlistable):
+            outs = [self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read),
+                    self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in"),
+                    self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)]
+        outs.append(self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="again"))
+        outs.append(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read))
+        self.assertIn("STAGING_PASS", outs[3].get("systemMessage", ""))
+        for o in outs:
+            self.assertNotIn(value, json.dumps(o))
+
+    def test_a_deleted_nested_env_hides_rules_until_the_next_scan(self) -> None:
+        value = "hunter" + "1" * 10
+        read = self.path_rule(value)
+        (self.project / "server" / ".env").write_text("OTHER_PASS=other-value-123\n", encoding="utf-8")
+        self.start()
+        (self.project / "server" / ".env").unlink()
+        self.assertNotIn(value, json.dumps(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
+        self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="next")
+        self.assertIn(value, context(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
+
+    def test_an_env_rewritten_with_the_same_size_and_mtime_is_noticed(self) -> None:
+        value = "hunter" + "2" * 10
+        read = self.path_rule(value)
+        env_file = self.project / "server" / ".env"
+        env_file.write_text("STAGING_PASS=%s\n" % ("z" * len(value)), encoding="utf-8")
+        self.start()
+        st = os.stat(str(env_file))
+        with open(str(env_file), "r+", encoding="utf-8") as f:  # same inode and size
+            f.write("STAGING_PASS=%s\n" % value)
+        os.utime(str(env_file), ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotIn(value, json.dumps(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
 
     def test_session_rules_stay_separate_while_held(self) -> None:
         a, b = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
