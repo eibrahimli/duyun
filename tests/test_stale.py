@@ -10,7 +10,7 @@ from unittest import mock
 
 from support import ProjectCase, fixture, run_hook
 
-from nsit import deliver, env, stale, store
+from nsit import deliver, env, stale, store, sweep
 
 RULE = """## R-aaaaaa: Keep dates in one helper
 - why: one place for time zones
@@ -286,6 +286,7 @@ class NoticeTest(StaleCase):
         self.git("rm", "-q", "-r", "gone")
         self.commit_all("drop")
         resume = self.payload("session_start_resume.json")
+        sweep.on_session_start(resume, self.project)  # dispatch runs it first (T11)
         deliver.on_session_start(resume, self.project)
         stale.on_session_start(resume, self.project)
         prompt = self.payload("user_prompt_submit.json")

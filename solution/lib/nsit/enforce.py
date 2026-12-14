@@ -637,8 +637,14 @@ def _pre(payload: Dict[str, Any], root: Path, tool: str) -> Optional[Dict[str, A
 
 
 def _active(root: Path, session: Optional[str], state: Optional[Dict[str, Any]] = None) -> List[Any]:
-    from . import expiry, store
-    rules = [r for r in store.load(root).rules if expiry.applies(r, session)]
+    from . import expiry, store, sweep
+    # a rule that may hold a secret is never quoted in a deny or a pause (T11); one not yet
+    # checked is still enforced, named by ID only
+    memory = store.load(root)
+    shown, held = sweep.split(root, memory.rules, hashes=memory.hashes)
+    # which session a rule belongs to is decided before redact drops its until line
+    rules = [r for r in shown if expiry.applies(r, session)] + [
+        sweep.redact(h) for h in held if expiry.applies(h, session)]
     return with_written(root, rules, state)
 
 

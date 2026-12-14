@@ -49,8 +49,9 @@ Rule = namedtuple("Rule", "id kind title why scope forbid requires enforce by da
                             None, None, ()))
 Rule.__doc__ = ("A rule. kind: permanent or temporary (the file; a rule with until goes to temporary). "
                 "forbid is a Scope of paths and commands; requires, refs and distinct are tuples.")
-Memory = namedtuple("Memory", "rules writable notices")
-Memory.__doc__ = "Active rules in file order, whether writes are allowed, and notices for the user"
+Memory = namedtuple("Memory", "rules writable notices hashes", defaults=(None,))
+Memory.__doc__ = ("Active rules in file order, whether writes are allowed, notices for the user, and the hash "
+                  "of the bytes each active file's rules were parsed from (None: not read)")
 
 _rng = random.SystemRandom()
 
@@ -595,7 +596,13 @@ def _recover(root: Path, sd: Path) -> None:
             return
         os.replace(str(prepared), str(target))
         _checkpoint("recover_replaced")
-    env.update_state(root, _clear_pending)
+
+    def done(state: Dict[str, Any]) -> None:
+        from . import sweep
+        _clear_pending(state)
+        # each prepared file had its recorded hash, so the text added was checked (T11)
+        sweep.carry(state, record.get("steps") or [])
+    env.update_state(root, done)
 
 
 def _stop(root: Path, record: Dict[str, Any], notify: bool) -> None:
@@ -671,11 +678,16 @@ def _load(root: Path) -> Memory:
     sd = env._state_dir(root, create=False)
     if sd is None:
         view = _tolerant_view(mdir, None)
-        return Memory(view.rules(), view.writable, view.notices)
+        return Memory(view.rules(), view.writable, view.notices, _parsed_hashes(view))
     _recover_if_needed(root, sd)
     with env._lock(sd, exclusive=False):
         view = _tolerant_view(mdir, sd)
-    return Memory(view.rules(), view.writable, view.notices)
+    return Memory(view.rules(), view.writable, view.notices, _parsed_hashes(view))
+
+
+def _parsed_hashes(view: _View) -> Dict[str, str]:
+    """What the secret sweep compares (T11): the bytes parsed, not a later read."""
+    return {n: _hash(view.raw[n]) for n in ACTIVE if view.raw.get(n) is not None}
 
 
 def _tolerant_view(mdir: Path, sd: Optional[Path]) -> _View:
@@ -821,7 +833,12 @@ def _apply(root: Path, raw: Dict[str, Optional[bytes]], plan: _Plan) -> bool:
             os.replace(str(sd / step["prepared_path"]), str(target))
             _checkpoint("replaced")
         _checkpoint("before_clear")
-        env.update_state(root, _clear_pending)
+
+        def done(state: Dict[str, Any]) -> None:
+            from . import sweep
+            _clear_pending(state)
+            sweep.carry(state, steps)  # the text added was checked: a checked file stays checked (T11)
+        env.update_state(root, done)
         return True
 
 

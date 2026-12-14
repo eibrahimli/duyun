@@ -562,8 +562,10 @@ def _block(lines: Sequence[str], budget: int = BUDGET) -> Optional[str]:
 
 
 def findings(root: Path) -> List[Finding]:
-    from . import store
-    return check_refs(root, find_refs(root, store.load(root)))
+    from . import store, sweep
+    memory = store.load(root)
+    # a rule that may hold a secret gives no references: a notice would quote them (T11)
+    return check_refs(root, find_refs(root, memory._replace(rules=sweep.visible(root, memory.rules, hashes=memory.hashes))))
 
 
 def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:

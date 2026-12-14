@@ -75,6 +75,9 @@ def _satisfy(rule: Any) -> List[str]:
 
 def _line(rule: Any, satisfy: Optional[Sequence[str]] = None) -> str:
     """One rule in its shortest useful form: title, why and what satisfies it."""
+    from . import sweep
+    if rule.title == sweep.HELD:  # not yet checked for secrets (T11): its ID, nothing it says
+        return "- %s: %s." % (rule.id, sweep.HELD)
     if rule.source:  # cited, never quoted
         text = "- %s." % _cite(rule)
     else:
@@ -352,10 +355,12 @@ def _clear_stopped(root: Path, ids: Sequence[str]) -> None:
 
 
 def _rules(root: Path, session: Optional[str]) -> Tuple[List[Any], List[str]]:
-    """Active rules, without another session's `until: session` rules (T08)."""
-    from . import expiry, store
+    """Active rules, without another session's `until: session` rules (T08) and only those
+    the secret sweep lets Claude see (T11)."""
+    from . import expiry, store, sweep
     memory = store.load(root)
-    return [r for r in memory.rules if expiry.applies(r, session)], list(memory.notices)
+    return ([r for r in sweep.visible(root, memory.rules, hashes=memory.hashes) if expiry.applies(r, session)],
+            list(memory.notices))
 
 
 # ---------------------------------------------------------------- SessionStart and prompts
