@@ -58,6 +58,7 @@ Outside the project, it writes only one line, `export NSIT_PROJECT_ROOT='…'`, 
 
 Nothing it keeps between sessions may contain a secret.
 
+- Detectors: known key formats, URLs with a password, passwords typed into commands (`mysql -pPW`, `curl -u user:PW`, `sshpass -p`, `redis-cli -a`, `--password PW`), values after words such as password or token, high-entropy strings, and your `.env` values.
 - Every write is checked first: the CLI input, rule text, reasons and evidence. A hit refuses the whole write, and the message names only the detector or the `.env` key, never the value. If the check itself fails, nothing is written.
 - Claude's Edit, Write and NotebookEdit calls on instruction files (`CLAUDE.md`, `.claude/rules/`, and private ones such as `CLAUDE.local.md`) are checked too, and denied if the new text holds a secret.
 - If a secret reaches a memory file another way (a hand edit, a git merge), it is reported at the next session start or stop, with the file, line and detector. That rule stops being shown, and the file is never rewritten behind your back.
