@@ -700,10 +700,40 @@ class ReviewFindingsTest(EnforceCase):
         self.init_repo()
         self.claude_md("# Project", "", AdoptTest.LINE)
         self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
-        with mock.patch.object(similar, "instruction_files", return_value=[]):
+        real = env.run_git
+
+        def failing(root, *args, **kw):
+            return None if args[:1] == ("ls-files",) else real(root, *args, **kw)
+        with mock.patch.object(env, "run_git", failing):
             out = self.start()
         self.assertNotIn("nsit adopt", out.get("systemMessage", ""))
         self.assertEqual(decision(self.pre("make deploy")), "deny")  # still pauses
+
+    def test_an_adopted_file_that_git_starts_ignoring_unlinks_and_is_not_opened(self) -> None:
+        self.init_repo()
+        self.claude_md("# Project", "", AdoptTest.LINE)
+        self.git("add", "CLAUDE.md")
+        self.git("commit", "-qm", "md")
+        self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
+        rid = next(r.id for r in store.load(self.project).rules if r.title.startswith("Enforces"))
+        self.nsit("breach", rid)
+        self.start()
+        self.assertEqual(decision(self.pre("make deploy")), "deny")
+        (self.project / ".gitignore").write_text("CLAUDE.md\n", encoding="utf-8")
+        self.git("rm", "-q", "--cached", "CLAUDE.md")
+        opened = []
+        real = env.read_nofollow
+
+        def spy(path, *a, **kw):
+            if str(path).endswith("CLAUDE.md"):
+                opened.append(path)
+            return real(path, *a, **kw)
+        with mock.patch.object(env, "read_nofollow", spy):
+            notice = self.start().get("systemMessage", "")
+            after = self.pre("make deploy")
+        self.assertIn(rid, notice)
+        self.assertEqual(decision(after), "")
+        self.assertEqual(opened, [], "a git-ignored instruction file is private: never opened")
 
     def test_a_deleted_only_instruction_file_unlinks_in_a_repo(self) -> None:
         self.init_repo()

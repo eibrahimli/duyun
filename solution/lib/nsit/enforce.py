@@ -274,13 +274,14 @@ def line_present(root: Path, source: str) -> bool:
 
 def _unlinked(root: Path, adopted: Sequence[Any]) -> Tuple[List[str], bool]:
     """IDs of adopted rules whose source line is gone, and whether that list is complete.
-    When git lists no instruction file in a repository (a failure looks the same), only
-    rules whose file is gone from disk count, and the others keep their earlier state."""
+    A file git no longer lists (deleted, or ignored and so private) unlinks its rules. If
+    git fails to list files, only rules whose file is gone from disk count, and the others
+    keep their earlier state."""
     from . import similar
     if not adopted:
         return [], True
     listed = set(similar.instruction_files(root))
-    complete = bool(listed) or not env.repo_info(root).is_repo
+    complete = bool(listed) or not env.repo_info(root).is_repo or _git_lists(root)
     out = []
     for rule in adopted:
         m = _SOURCE.match(rule.source.strip())
@@ -291,6 +292,12 @@ def _unlinked(root: Path, adopted: Sequence[Any]) -> Tuple[List[str], bool]:
         elif rel is None or not os.path.lexists(os.path.join(str(root), rel)):
             out.append(rule.id)
     return out, complete
+
+
+def _git_lists(root: Path) -> bool:
+    """Whether git can list the repository's files: an empty instruction-file list is then
+    real, not a failure (similar.instruction_files returns [] for both)."""
+    return env.run_git(Path(root).resolve(), "ls-files", "-co", "--exclude-standard", "-z") is not None
 
 
 def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
