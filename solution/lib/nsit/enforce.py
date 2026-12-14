@@ -637,8 +637,9 @@ def _pre(payload: Dict[str, Any], root: Path, tool: str) -> Optional[Dict[str, A
 
 
 def _active(root: Path, session: Optional[str], state: Optional[Dict[str, Any]] = None) -> List[Any]:
-    from . import expiry, store
-    rules = [r for r in store.load(root).rules if expiry.applies(r, session)]
+    from . import expiry, store, sweep
+    hidden = sweep.withheld(root)  # a rule holding a secret is never quoted in a deny (T11)
+    rules = [r for r in store.load(root).rules if expiry.applies(r, session) and r.id.lower() not in hidden]
     return with_written(root, rules, state)
 
 
