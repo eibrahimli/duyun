@@ -527,5 +527,64 @@ class MergeChecks(ProjectCase):
         self.assertEqual(folders("cd x || b | c"), [".", ".", "."])
         self.assertEqual(folders("cd a || cd b || x"), [".", ".", "."])
 
+class ConditionNeeds(unittest.TestCase):
+    """T07: the body of if/while needs its condition; succeeded() gives what exit 0 proves."""
+
+    def needs(self, cmd: str) -> list:
+        parts = globs.command_parts(cmd, ".")
+        self.assertIsNotNone(parts, repr(cmd))
+        return [p.needs for p in parts]
+
+    def test_if_and_while_bodies_need_the_condition(self) -> None:
+        self.assertEqual(self.needs("if a; then b; fi"), [(), (0,), ()])
+        self.assertEqual(self.needs("if a && b; then c; d; fi"), [(), (0,), (0, 1), (0, 1), ()])
+        self.assertEqual(self.needs("if a; then b; else c; fi"), [(), (0,), (), ()])
+        self.assertEqual(self.needs("if a; then b; elif c; then d; fi"), [(), (0,), (), (2,), ()])
+        self.assertEqual(self.needs("while a; do b; done"), [(), (0,), ()])
+        self.assertEqual(self.needs("while a; do b && c; done"), [(), (0,), (0, 1), ()])
+        self.assertEqual(self.needs("if a; then { b; c; }; fi"), [(), (0,), (0,), ()])
+        self.assertEqual(self.needs("if a; then (b); fi"), [(), (0,), ()])
+
+    def test_what_the_condition_does_not_prove(self) -> None:
+        self.assertEqual(self.needs("until a; do b; done"), [(), (), ()])
+        self.assertEqual(self.needs("if ! a; then b; fi"), [(), (), ()])
+        self.assertEqual(self.needs("if a; b; then c; fi"), [(), (), (1,), ()])
+        self.assertEqual(self.needs("fi; then b"), [(), ()])
+
+    def test_outer_chain_and_after_the_statement(self) -> None:
+        self.assertEqual(self.needs("x && if a; then b; fi; y"), [(), (0,), (0, 1), (0,), ()])
+        self.assertEqual(self.needs("if a; then if b; then c; fi; d; fi"),
+                         [(), (0,), (0, 1), (0,), (0,), ()])
+
+    def test_succeeded(self) -> None:
+        def ok(cmd: str) -> list:
+            found = globs.succeeded(cmd, ".")
+            self.assertIsNotNone(found, repr(cmd))
+            parts, done = found
+            return sorted(" ".join(parts[i].words) for i in done)
+        self.assertEqual(ok("make lint && git commit"), ["git commit", "make lint"])
+        self.assertEqual(ok("make lint; git commit"), ["git commit"])
+        self.assertEqual(ok("make lint || true"), [])
+        self.assertEqual(ok("make lint | tee log"), ["tee log"])
+        self.assertEqual(ok("if make lint; then git commit; fi"), ["fi"])
+        self.assertEqual(ok("make lint &"), [])
+        self.assertIsNone(globs.succeeded("echo 'x", "."))
+
+    def test_nothing_is_proven_when_the_shell_may_end_early(self) -> None:
+        for cmd in ("[ -f Makefile ] || exit 0; make lint", "cd api || exit 0; make lint",
+                    "exec true; make lint", "trap 'exit 0' ERR; make lint", "f() { return 0; }; make lint",
+                    "kill -9 $$; make lint", "logout; make lint"):
+            found = globs.succeeded(cmd, ".")
+            self.assertTrue(found is None or found[1] == frozenset(), cmd)
+        self.assertEqual(len(globs.succeeded("make lint && echo exited", ".")[1]), 2)
+
+    def test_exec_as_an_argument_is_not_the_shell_exec(self) -> None:
+        self.assertEqual(globs.succeeded("pnpm exec lint", ".")[1], frozenset({0}))
+        self.assertEqual(len(globs.succeeded("pnpm exec lint && git commit -m x", ".")[1]), 2)
+        self.assertEqual(len(globs.succeeded("docker compose exec web make lint", ".")[1]), 1)
+        for cmd in ("VAR=1 exec true; make lint", "make a && exec true; make lint", "(exec true); make lint"):
+            self.assertEqual(globs.succeeded(cmd, ".")[1], frozenset(), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
