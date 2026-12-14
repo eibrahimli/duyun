@@ -521,7 +521,7 @@ class SessionRuleTest(ExpiryCase):
         self.start(OTHER)  # the purge removes the file, then expiry ends the rule
         self.assertIsNone(self.rule(rid))
 
-    def test_a_resumed_session_keeps_its_rule(self):
+    def test_a_resume_without_a_session_end_keeps_its_rule(self):
         self.start(SESSION)
         rid = self.global_session_rule()
         self.assertIn(rid, self.start(SESSION, source="resume"))
@@ -548,3 +548,113 @@ class PostToolTest(ExpiryCase):
                                ("git status", False), ("git log --oneline", False), ("echo git merge", False),
                                ("git commit -m 'x'", True), ("git switch main", True), ("ls", False)):
             self.assertEqual(expiry.moves_refs(command, str(self.project)), moves, command)
+
+
+class ReviewFindingsTest(ExpiryCase):
+    """Regressions for the T08 review."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_repo()
+
+    def test_a_merge_only_in_a_newer_remote_target_before_the_rule_does_not_count(self):
+        upstream = self.project
+        self.branch_with_work("feature")
+        clone = self.tmp / "clone"
+        self.git("clone", "-q", str(upstream), str(clone), cwd=self.tmp)
+        self.git("merge", "-q", "--no-ff", "-m", "merge feature", "feature", cwd=upstream)
+        self.use_project(clone)
+        self.git("fetch", "-q", "origin")  # origin/main has the merge; local main is behind
+        rid = self.add("merged feature")
+        self.forget_state()  # a teammate's clone: only the until line
+        self.assertNotEqual(self.evaluate(rid).status, expiry.EXPIRED)
+
+    def test_a_session_rule_keeps_its_session_file(self):
+        os.environ[expiry.SESSION_VAR] = SESSION
+        code, out = self.run_cli("add", stdin="title: Skip slow tests\nglobal: yes\nuntil: session\n")
+        self.assertEqual(code, 0, out)
+        rid = out.split("saved ")[1].split(" ")[0]
+        self.assertTrue((self.mem / ".state" / ("session-%s.json" % SESSION)).exists())
+        self.assertNotEqual(self.evaluate(rid, session=OTHER).status, expiry.EXPIRED)
+
+    def test_a_git_failure_is_not_a_missing_repo(self):
+        rid = self.add("exists new.txt")
+        (self.project / "new.txt").write_text("x", encoding="utf-8")
+        real = env.run_git
+        with mock.patch.object(env, "run_git", lambda root, *a, **k: None if a[:1] == ("rev-parse",)
+                               else real(root, *a, **k)):
+            self.assertEqual(self.evaluate(rid).status, expiry.UNCLEAR)
+
+    def test_another_branch_seen_outside_proves_nothing(self):
+        self.branch_with_work("feature/a")
+        rid = self.add("merged feature/* -> main")  # sees feature/a outside main
+        self.git("merge", "-q", "--ff-only", "feature/a")
+        self.git("branch", "-q", "-d", "feature/a")
+        self.git("branch", "feature/b")  # new and empty, never seen outside
+        self.assertNotEqual(self.evaluate(rid).status, expiry.EXPIRED)
+
+    def test_damaged_expiry_state_does_not_crash(self):
+        rid = self.add("merged redesign")
+        for bad in ({"expiry": [1]}, {"expiry": {"obs_by_rule": {rid: 5}}}):
+            env.update_state(self.project, lambda s, bad=bad: bad)
+            expiry.check(self.project)
+            self.assertIsNotNone(self.rule(rid))
+            self.assertEqual(self.evaluate(rid).status, expiry.UNCLEAR)
+
+    def test_a_session_rule_of_another_session_is_no_duplicate(self):
+        self.start(SESSION)
+        self.start(OTHER)
+        for sid in (SESSION, OTHER):
+            os.environ[expiry.SESSION_VAR] = sid
+            code, out = self.run_cli("add", stdin="title: Skip slow tests\nglobal: yes\nuntil: session\n")
+            self.assertEqual(code, 0, out)
+
+    def test_an_invalid_date_is_unclear(self):
+        self.hand_rule("R-aaaaaa", "date 2026-13-45")
+        self.assertEqual(self.evaluate("R-aaaaaa", now=day("2027-01-01")).status, expiry.UNCLEAR)
+
+    def test_a_pruned_deleted_branch_gives_a_notice(self):
+        self.branch_with_work()
+        rid = self.add("merged redesign")
+        self.git("branch", "-q", "-D", "redesign")
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("gc", "-q", "--prune=now")
+        outcome = self.evaluate(rid)
+        self.assertEqual(outcome.status, expiry.UNCLEAR)
+        self.assertIn("deleted", outcome.evidence or "")
+
+    def test_a_recorded_commit_of_another_target_is_ignored(self):
+        self.git("branch", "release")
+        self.branch_with_work()
+        self.git("switch", "-q", "release")
+        self.git("merge", "-q", "--no-ff", "-m", "merge redesign", "redesign")
+        self.git("switch", "-q", "main")
+        main = self.head("main")
+        self.hand_rule("R-aaaaaa", "merged redesign -> release (main at %s)" % main[:12])
+        self.assertNotEqual(self.evaluate("R-aaaaaa").status, expiry.EXPIRED)
+
+    def test_a_path_keeps_its_spaces(self):
+        (self.project / "a  b.txt").write_text("x", encoding="utf-8")
+        self.git("add", "a  b.txt")
+        self.git("commit", "-q", "-m", "spaces")
+        self.hand_rule("R-aaaaaa", "missing `a  b.txt`")
+        self.assertEqual(self.evaluate("R-aaaaaa").status, expiry.ACTIVE)
+
+    def test_a_branch_name_with_invalid_utf8_stays_out_of_the_text(self):
+        self.git("switch", "-q", "-c", "redesign-x")
+        tip = self.commit("r.txt")
+        self.git("switch", "-q", "main")
+        packed = self.project / ".git" / "packed-refs"
+        with open(str(packed), "ab") as f:  # APFS refuses such file names, packed-refs doesn't
+            if f.tell() == 0:
+                f.write(b"# pack-refs with: peeled fully-peeled sorted \n")
+            f.write(self.head("main").encode() + b" refs/heads/redesign-\xff\n")  # empty: unproven
+        rid = self.add("merged redesign-*")
+        self.git("merge", "-q", "--ff-only", "redesign-x")
+        self.git("branch", "-q", "-D", "redesign-x")
+        outcome = self.evaluate(rid)
+        self.assertEqual(outcome.status, expiry.UNCLEAR)
+        outcome.evidence.encode("utf-8")  # no lone surrogates
+        context = self.start()
+        context.encode("utf-8")
+        self.assertIn(rid, context)
