@@ -148,11 +148,23 @@ def _globs_of(rec: Dict[str, Any]) -> List[str]:
 
 
 def _without_secrets(root: Path, found: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """found without the records whose globs hold a secret. Raises when the check fails,
+    so the scan counts as failed and the records found before are kept."""
     from . import secrets
     texts = [g for rec in found.values() for g in _globs_of(rec)]
-    if not texts or secrets.check(texts, root).status == secrets.CLEAN:
+    verdict = secrets.check(texts, root) if texts else None
+    if verdict is None or verdict.status == secrets.CLEAN:
         return found
-    return {k: rec for k, rec in found.items() if secrets.check(_globs_of(rec), root).status == secrets.CLEAN}
+    if verdict.status == secrets.FAILED:
+        raise RuntimeError("the secret check failed")
+    out = {}
+    for k, rec in found.items():
+        status = secrets.check(_globs_of(rec), root).status
+        if status == secrets.FAILED:
+            raise RuntimeError("the secret check failed")
+        if status == secrets.CLEAN:
+            out[k] = rec
+    return out
 
 
 def _to_rules(records: Dict[str, Any], rules: Sequence[Any]) -> List[Any]:
@@ -169,7 +181,7 @@ def _to_rules(records: Dict[str, Any], rules: Sequence[Any]) -> List[Any]:
             continue
         source = rec.get("source")
         if isinstance(source, str):
-            if rec.get("ended") is True:
+            if rec.get("ended") is True or rec.get("stale") is True:
                 continue
             scope_paths = tuple(_strs(rec.get("scope_globs")))
             out.append(store.Rule(id=rid, kind="written", title="Enforces " + source.split(" #", 1)[0],
@@ -249,22 +261,39 @@ def _private_name(root: Path, rel: str) -> bool:
     return os.path.basename(real).casefold() == similar.PRIVATE_NAME or not real.startswith(base.rstrip("/") + "/")
 
 
-def line_present(root: Path, source: str, strict: bool = False) -> bool:
+def line_present(root: Path, source: str) -> bool:
     """Whether the instruction line a source (FILE:LINE #hash) names is still in its file,
-    at any line. strict: also run the private-file check that asks git (SessionStart)."""
+    at any line. Checks private names without git; SessionStart also needs the file in
+    git's list of instruction files (O2)."""
     from . import similar
     m = _SOURCE.match(source.strip()) if isinstance(source, str) else None
     rel = similar.normalize_rel(m.group(1)) if m else None
     root = Path(root).resolve()
     if rel is None or not similar.is_instruction(rel) or _private_name(root, rel):
         return False
-    if strict and similar.is_private(root, rel):
-        return False
     lines = similar._read_lines(root, rel)
     return lines is not None and any(similar.line_hash(line) == m.group(3) for line in lines)
 
 
 # ---------------------------------------------------------------- SessionStart
+
+def _unlinked(root: Path, adopted: Sequence[Any]) -> Optional[List[str]]:
+    """IDs of adopted rules whose source line is gone, or None when that can't be told:
+    git listed no instruction file in a repository (a failure looks the same)."""
+    from . import similar
+    if not adopted:
+        return []
+    listed = set(similar.instruction_files(root))
+    if not listed and env.repo_info(root).is_repo:
+        return None
+    out = []
+    for rule in adopted:
+        m = _SOURCE.match(rule.source.strip())
+        rel = similar.normalize_rel(m.group(1)) if m else None
+        if rel not in listed or not line_present(root, rule.source):
+            out.append(rule.id)
+    return out
+
 
 def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     from . import store
@@ -273,7 +302,7 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
     except Exception:  # noqa: BLE001 - keep the records found before
         records = None
     adopted = [r for r in store.load(root).rules if r.source]
-    unlinked = [r.id for r in adopted if not line_present(root, r.source, strict=True)]
+    unlinked = _unlinked(root, adopted)
     newly = []  # type: List[str]
 
     def fn(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -287,10 +316,16 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
                     if prev.get(flag) is True:
                         r[flag] = True
                 new[key] = r
+            # a record this scan missed keeps its flags, unenforced, until its line is found again
+            for key, r in old.items():
+                r = _dict(r)
+                if key not in new and (r.get("block") is True or r.get("ended") is True) and len(new) < MAX_WRITTEN:
+                    new[key] = dict(r, stale=True)
             rec[WRITTEN] = new
-        before = {x.lower() for x in _strs(rec.get(UNLINKED))}
-        newly.extend(x for x in unlinked if x.lower() not in before)
-        rec[UNLINKED] = unlinked
+        if unlinked is not None:
+            before = {x.lower() for x in _strs(rec.get(UNLINKED))}
+            newly.extend(x for x in unlinked if x.lower() not in before)
+            rec[UNLINKED] = unlinked
         for k in (WRITTEN, UNLINKED):
             if not rec.get(k):
                 rec.pop(k, None)
