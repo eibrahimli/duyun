@@ -24,6 +24,7 @@ last successful scan), ``secret_ids`` (rule IDs with a hit), ``hit_count``. Sess
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -49,19 +50,37 @@ def withheld(root: Path, state: Optional[Dict[str, Any]] = None) -> Set[str]:
     return {i.lower() for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
 
 
-def visible(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> List[Any]:
-    """The rules Claude may see: none with a hit, and none from a memory file that changed
-    since its last successful scan. Rules of other kinds (derived ones) pass."""
+HELD = "(text held back until nsit's secret check runs)"
+
+
+def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> Tuple[List[Any], List[Any]]:
+    """(shown, held): shown are the rules Claude may see; held are rules from a memory
+    file changed since its last successful scan, not known to hold a secret, whose text
+    nobody has checked yet. Rules with a hit are in neither. Derived kinds are shown."""
     from . import store
     state = env.read_state(root) if state is None else state
-    rec = _record(state)
-    checked = rec.get("checked_hash_by_path")
+    checked = _record(state).get("checked_hash_by_path")
     checked = checked if isinstance(checked, dict) else {}
     secret = withheld(root, state)
     current = _hashes(root, store.ACTIVE)
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
-    return [r for r in rules if r.id.lower() not in secret
-            and (r.kind not in _FILE_OF_KIND or _FILE_OF_KIND[r.kind] in ok)]
+    shown, held = [], []
+    for r in rules:
+        if r.id.lower() in secret:
+            continue
+        (shown if r.kind not in _FILE_OF_KIND or _FILE_OF_KIND[r.kind] in ok else held).append(r)
+    return shown, held
+
+
+def visible(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> List[Any]:
+    """The rules Claude may see: none with a hit, and none from a memory file that changed
+    since its last successful scan."""
+    return split(root, rules, state)[0]
+
+
+def redact(rule: Any) -> Any:
+    """A held rule that can still be enforced: deny and pause reasons name its ID only."""
+    return rule._replace(title=HELD, why=None, until=None)
 
 
 def carry(state: Dict[str, Any], steps: Sequence[Dict[str, Any]]) -> None:
@@ -106,7 +125,7 @@ def _hashes(root: Path, names: Sequence[str]) -> Dict[str, str]:
 def _scan(root: Path, raw: Dict[str, bytes]) -> Tuple[List[Tuple[str, int, str, Optional[str]]], Set[str]]:
     """(file, line, detector, rule ID or None) for each hit, and the duplicated IDs
     (lower case). Raises if the check fails."""
-    from . import secrets, store
+    from . import deliver, secrets, store
     view = store._View({n: raw.get(n) for n in store.FILES})
     hits = []
     for name in store.FILES:
@@ -118,6 +137,24 @@ def _scan(root: Path, raw: Dict[str, bytes]) -> Tuple[List[Tuple[str, int, str, 
             rid = next((r for r, b in blocks if b.start <= hit.start < b.end), None)
             hits.append((name, text.count("\n", 0, hit.start) + 1, hit.reason,
                          rid if name in store.ACTIVE else None))
+    # each rule as delivery prints it, with wrapped lines joined: a value can span them
+    found = {rid for _n, _l, _r, rid in hits if rid}
+    shown, where = [], []  # type: List[str], List[Tuple[int, str, int, str]]
+    pos = 0
+    for name in store.ACTIVE:
+        for rid, b in view.blocks.get(name, []):
+            if rid in found:
+                continue
+            line = deliver._line(store._to_rule(b, rid, name))
+            where.append((pos, name, (view.text[name] or "").count("\n", 0, b.start) + 1, rid))
+            shown.append(line)
+            pos += len(line) + 1
+    starts = [w[0] for w in where]
+    for hit in secrets.find("\n".join(shown), root) if shown else []:
+        _pos, name, line, rid = where[bisect.bisect_right(starts, hit.start) - 1]
+        if rid not in found:
+            found.add(rid)
+            hits.append((name, line, hit.reason, rid))
     return hits, set(view.duplicates)
 
 

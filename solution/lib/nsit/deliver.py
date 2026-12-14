@@ -75,6 +75,9 @@ def _satisfy(rule: Any) -> List[str]:
 
 def _line(rule: Any, satisfy: Optional[Sequence[str]] = None) -> str:
     """One rule in its shortest useful form: title, why and what satisfies it."""
+    from . import sweep
+    if rule.title == sweep.HELD:  # not yet checked for secrets (T11): its ID, nothing it says
+        return "- %s: %s." % (rule.id, sweep.HELD)
     if rule.source:  # cited, never quoted
         text = "- %s." % _cite(rule)
     else:

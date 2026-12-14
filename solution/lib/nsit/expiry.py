@@ -685,6 +685,10 @@ def _report(root: Path, session: Optional[str], ended: Sequence[Tuple[Any, str]]
     def _until_text(rule: Any) -> str:
         return " ".join(rule.until.split()) if rule.id in shown else "withheld"
 
+    # the evidence comes from the until text (paths, branch names): withheld with it
+    ended = [(r, ev if r.id in shown else "evidence withheld") for r, ev in ended]
+    partial = [(r, ev if r.id in shown else "evidence withheld") for r, ev in partial]
+
     def fits(text: str, reserve: int) -> bool:
         return used + len(text) + 2 + reserve <= budget
 

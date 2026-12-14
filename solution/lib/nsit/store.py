@@ -595,7 +595,13 @@ def _recover(root: Path, sd: Path) -> None:
             return
         os.replace(str(prepared), str(target))
         _checkpoint("recover_replaced")
-    env.update_state(root, _clear_pending)
+
+    def done(state: Dict[str, Any]) -> None:
+        from . import sweep
+        _clear_pending(state)
+        # each prepared file had its recorded hash, so the text added was checked (T11)
+        sweep.carry(state, record.get("steps") or [])
+    env.update_state(root, done)
 
 
 def _stop(root: Path, record: Dict[str, Any], notify: bool) -> None:

@@ -308,7 +308,9 @@ class NoLeakTest(SweepCase):
         # rules from the unscanned file are held back until a scan passes
         self.merge_leak()
         out = self.pre("curl https://example.invalid")
-        self.assertNotIn("permissionDecision", out.get("hookSpecificOutput", {}))
+        # still enforced, but named by ID only: no text, no glob, no secret
+        self.assertIn("R-5ec4e7", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn("Deploy with the shared key", json.dumps(out))
         self.assertNotIn(fake_secret(), json.dumps(out))
         read = self.out("PreToolUse", "pre_tool_use_read.json",
                         tool_input={"file_path": str(self.project / "deploy.sh")})
@@ -384,6 +386,52 @@ class NoLeakTest(SweepCase):
         out = expiry._report(self.project, None, [(rule, "main contains it")], [], 4000)
         self.assertIn("R-1e1e1e", json.dumps(out))
         self.assertNotIn(fake_secret(), json.dumps(out))
+
+
+class SecondReviewTest(SweepCase):
+    def test_expiry_evidence_from_the_until_text_is_withheld(self) -> None:
+        (self.mem / "temporary.md").write_text(
+            "# Temporary rules\n\n## R-1e1e1e: Keep the old key file\n- why: legacy\n- scope: global\n"
+            "- until: missing `keys/%s.pem`\n" % fake_secret(), encoding="utf-8")
+        out = self.start()
+        self.assertIn("R-1e1e1e", json.dumps(out))
+        self.assertNotIn(fake_secret(), json.dumps(out))
+
+    def test_hand_edit_during_a_turn_still_blocks_by_id_only(self) -> None:
+        self.start()
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-b10c4d: Never publish by hand\n- why: CI publishes\n- scope: global\n"
+                    "- forbid: commands `npm publish`\n- enforce: block\n")
+        out = self.pre("npm publish")
+        spec = out.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+        self.assertIn("R-b10c4d", spec.get("permissionDecisionReason", ""))
+        self.assertNotIn("Never publish by hand", json.dumps(out))
+        self.assertNotIn("CI publishes", json.dumps(out))
+        self.assertNotIn("npm publish`", spec.get("permissionDecisionReason", ""))
+
+    def test_recovered_write_keeps_the_file_checked(self) -> None:
+        from nsit import store
+        self.start()
+
+        def crash(stage: str) -> None:
+            if stage == "recorded":
+                raise KeyboardInterrupt
+        with mock.patch.object(store, "_checkpoint", side_effect=crash):
+            with self.assertRaises(KeyboardInterrupt):
+                store.add(self.project, store.Rule(title="Run lint first", why="CI fails otherwise"))
+        out = self.start()
+        self.assertIn("Run lint first", context(out))
+        self.assertIn("Keep docs short", context(out))
+
+    def test_env_value_wrapped_across_lines(self) -> None:
+        (self.project / ".env").write_text("DB_PASS=Tr0ub4dor&3xyzQ9 horse\n", encoding="utf-8")
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-3a3a3a: Seed the database\n- why: uses Tr0ub4dor&3xyzQ9\n  horse\n- scope: global\n")
+        out = self.start()
+        self.assertIn("DB_PASS", out["systemMessage"])
+        self.assertIn("R-3a3a3a", out["systemMessage"])
+        self.assertNotIn("Tr0ub4dor", json.dumps(out))
 
 
 class HookRunTest(SweepCase):
