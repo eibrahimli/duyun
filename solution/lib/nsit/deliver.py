@@ -41,6 +41,7 @@ _TOOLS = _EDITS | {"Bash"}
 _SPACE = re.compile(r"[\x00-\x1f\x7f\s]+")
 _PATHISH = re.compile(r"/|\.[A-Za-z0-9]{1,8}\Z")
 _STRIP = "`'\"()[]{}<>,;:!?*"
+MAX_EDITED = 200        # files Claude edited, kept per session (as hashes) to judge git add
 _GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 
 
@@ -49,6 +50,11 @@ _GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--nam
 def _one(text: Any, limit: int = TITLE) -> str:
     text = _SPACE.sub(" ", str(text or "")).strip()
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _stop(text: str) -> str:
+    """The full stop text needs before another sentence follows it."""
+    return "" if text.endswith((".", "!", "?", "…")) else "."
 
 
 def _code(pattern: str) -> str:
@@ -82,9 +88,10 @@ def _line(rule: Any, satisfy: Optional[Sequence[str]] = None) -> str:
         text = "- %s." % _cite(rule)
     else:
         title = _one(rule.title)
-        text = "- %s: %s%s" % (rule.id, title, "" if title.endswith((".", "!", "?")) else ".")
+        text = "- %s: %s%s" % (rule.id, title, _stop(title))
         if rule.why:
-            text += " Why: %s" % _one(rule.why)
+            why = _one(rule.why)
+            text += " Why: %s%s" % (why, _stop(why))
         if rule.until:
             text += " Until: %s." % _one(rule.until)
     todo = list(satisfy) if satisfy is not None else _satisfy(rule)
@@ -254,6 +261,51 @@ def _is_git_add(part: Any) -> bool:
     return k < len(words) and words[k] in ("add", "stage")
 
 
+def _edited_key(rel: str) -> str:
+    """State key for "Claude edited rel with its own tools in this session": a hash, so state
+    keeps no path."""
+    return hashlib.sha256(("edited\0%s" % rel).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _note_edited(rec: Dict[str, Any], rel: str) -> None:
+    have = rec.get("edited_hashes") if isinstance(rec.get("edited_hashes"), list) else []
+    key = _edited_key(rel)
+    rec["edited_hashes"] = ([k for k in have if k != key] + [key])[-MAX_EDITED:]
+
+
+def _stages_new(root: Path, part: Any, track: Dict[str, Any]) -> bool:
+    """Whether git add part can stage content no tracked edit covers (O4). Staging only plain
+    file paths that Claude edited with Edit, Write or NotebookEdit in this session adds
+    nothing new, because those edits already count. Options, globs, folders, variables and
+    any other file count as an edit."""
+    import os
+    from . import globs
+    if not _is_git_add(part):
+        return False
+    words = list(part.words)
+    k = 1
+    while words[k].startswith("-"):
+        k += 2 if words[k] in _GIT_OPTS_WITH_VALUE else 1
+    if k != 1 or part.folder is None:
+        return True  # git -C DIR add ...: a folder of its own
+    edited = track.get("edited_hashes")
+    edited = set(edited) if isinstance(edited, list) else set()
+    paths = words[k + 1:]
+    if paths[:1] == ["--"]:
+        paths = paths[1:]
+    elif "--" in paths:
+        return True
+    if not paths:
+        return True
+    for word in paths:
+        if word.startswith("-") or any(c in word for c in "*?[]$`\\:~") or not word.strip():
+            return True
+        rel = globs.rel_path(root, word if word.startswith("/") else os.path.join(part.folder, word))
+        if rel in (None, ".") or _edited_key(rel) not in edited:
+            return True
+    return False
+
+
 def _done_key(root: Path, req: str, folder: Optional[str]) -> Optional[str]:
     """State key for "required command req succeeded in this folder": a hash, because a
     hand-written requires glob may hold a secret. None when the folder is unknown."""
@@ -270,7 +322,7 @@ def _requires_met(root: Path, req: str, i: int, parts: Sequence[Any], track: Dic
     in the same folder: earlier in the same && chain (Part.needs), or in an earlier tool
     call."""
     from . import globs
-    edits = [j for j in range(i) if _is_git_add(parts[j])]
+    edits = [j for j in range(i) if _stages_new(root, parts[j], track)]
     last = max(edits) if edits else None
     folder = parts[i].folder
     if folder is not None and any(globs.match_command(req, parts[j]) and parts[j].folder == folder
@@ -676,8 +728,9 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
     if session is None or not isinstance(tool, str):
         return None
     if tool in _EDITS:
-        if _target(payload, root) is not None:  # edits outside the project don't count
-            _update(root, session, _record_edit)
+        rel = _target(payload, root)
+        if rel is not None:  # edits outside the project don't count
+            _update(root, session, lambda rec: (_record_edit(rec), _note_edited(rec, rel)))
         return None
     command = _command(payload) if tool == "Bash" else None
     found = globs.succeeded(command, _cwd(payload)) if command else None
@@ -703,7 +756,8 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
 
     def change(rec: Dict[str, Any]) -> None:
         by_hash = rec.get("done_seq_by_hash") if isinstance(rec.get("done_seq_by_hash"), dict) else {}
-        events = sorted([(i, None) for i in adds] + done, key=lambda e: e[0])  # type: ignore[arg-type]
+        news = [i for i in adds if _stages_new(root, parts[i], rec)]
+        events = sorted([(i, None) for i in news] + done, key=lambda e: e[0])  # type: ignore[arg-type]
         for _, keys in events:
             if keys is None:
                 _record_edit(rec)
@@ -723,5 +777,8 @@ def on_failure(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     command = _command(payload) if payload.get("tool_name") == "Bash" and session else None
     parts = globs.command_parts(command, _cwd(payload)) if command and session else None
     if parts and any(_is_git_add(p) for p in parts):
-        _update(root, session, _record_edit)  # type: ignore[arg-type]
+        def change(rec: Dict[str, Any]) -> None:
+            if any(_stages_new(root, p, rec) for p in parts):
+                _record_edit(rec)
+        _update(root, session, change)  # type: ignore[arg-type]
     return None
