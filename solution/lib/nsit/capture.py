@@ -64,7 +64,11 @@ MAX_OUTPUT = 20000      # characters read from the end of each output stream
 # ("" when the marker names it in its first group) and the exit code (an int, or "" to
 # read it from the first group). make exits 2 whatever the recipe's own code was.
 _MARKS = (
-    (re.compile(r"^make(?:\[\d+\])?: \*\*\* .*(?:\bError \d+|Stop\.)", re.M), "make", 2),
+    # make: "make: *** [t] Error 1", "Makefile:2: *** ENV is not set.  Stop." ($(error) and
+    # parse errors), after output with no final newline ("oopsmake: ***"), and BSD make's
+    # "*** Error code 1" and lone "Stop.": anywhere in a line, whatever comes before
+    (re.compile(r"\*\*\* [^\n]*?(?:\bError(?: code)? \d+|Stop\.)"), "make", 2),
+    (re.compile(r"^Stop\.$", re.M), "make", 2),
     (re.compile(r"^npm (?:error|ERR!) ", re.M), "npm", 1),
     (re.compile(r"^\s*ERR_PNPM_[A-Z_]+", re.M), "pnpm", 1),
     (re.compile(r"^error Command failed with exit code (\d+)", re.M), "yarn", ""),

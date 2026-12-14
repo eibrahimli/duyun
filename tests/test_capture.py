@@ -682,6 +682,25 @@ class PipedTest(CaptureCase):
                 self.piped(passed, output)
                 self.assertEqual(self.stop(), "")
 
+    def test_every_make_failure_shape_is_seen(self) -> None:
+        # real GNU make 3.81 output: $(error) and parse errors name the Makefile, not make;
+        # a recipe's output without a final newline runs into make's own line; BSD make
+        shapes = ("Makefile:2: *** ENV is not set.  Stop.\n",
+                  "Makefile:2: *** missing separator.  Stop.\n",
+                  "oopsmake: *** [t] Error 1\n",
+                  "Makefile:1: config.mk: No such file or directory\nmake: *** No rule to make target `config.mk'.  Stop.\n",
+                  "make: *** No targets specified and no makefile found.  Stop.\n",
+                  "*** Error code 1\n\nStop.\nmake: stopped in /src\n")
+        for output in shapes:
+            with self.subTest(output=output):
+                self.fresh()
+                self.piped("make test 2>&1 | tail", output)
+                self.assertEqual(len(self.failures()), 1, "recorded as a failure")
+                self.fresh()
+                self.bash_fail("make test", code=2)
+                self.piped("make test ENV=x 2>&1 | tail", output)
+                self.assertEqual(self.stop(), "", "never a fix")
+
     def test_a_make_marker_blocks_the_make_fix(self) -> None:
         self.bash_fail("make test", code=2)
         self.piped("make test ENV=x 2>&1 | tail", "make: *** [test] Error 1\n")
