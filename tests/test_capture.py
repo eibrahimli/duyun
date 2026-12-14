@@ -583,6 +583,13 @@ class SkillTest(CaptureCase):
             with self.subTest(needed=needed):
                 self.assertIn(needed, body)
 
+    def test_skill_asks_who_a_time_limited_rule_is_for(self) -> None:
+        """T08: "just for today" could mean this session or the whole project and team."""
+        _, body = self.frontmatter()
+        for needed in ("just for today", "ask the user", "only this session", "whole project", "teammates"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, body)
+
     def test_skill_never_sends_claude_into_env_files(self) -> None:
         _, body = self.frontmatter()
         self.assertNotIn("sed ", body)
