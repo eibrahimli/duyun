@@ -46,7 +46,7 @@ Everything goes into the project you work in:
 
 The three Markdown files are plain text: one `## R-xxxxxx: title` block per rule. You can read them, edit them by hand, review them in a PR and commit them, so teammates get the same rules. Text outside the rule blocks is kept as written. A damaged or conflicted file is reported, never overwritten.
 
-Outside the project, it writes only one line, `export NSIT_PROJECT_ROOT='…'`, to the session environment file that Claude Code provides at session start (`CLAUDE_ENV_FILE`). That is how `nsit` finds the project root from Claude's shell. It never edits `CLAUDE.md` or any other instruction file itself. To fix a stale line, it prints the edit for Claude to propose to you.
+Outside the project, it writes only two lines, `export NSIT_PROJECT_ROOT='…'` and `export NSIT_SESSION_ID='…'`, to the session environment file that Claude Code provides at session start (`CLAUDE_ENV_FILE`). They are how `nsit`, run from Claude's shell, finds the project root and knows which session it is in. `NSIT_SESSION_ID` ties an `until: session` rule to the session that recorded it. That rule is shown, listed (`nsit list`) and matched (`nsit similar`) only in that session, and ends when it ends. In your own terminal, where `NSIT_SESSION_ID` isn't set, `nsit list` shows every rule, other sessions' included. It never edits `CLAUDE.md` or any other instruction file itself. To fix a stale line, it prints the edit for Claude to propose to you.
 
 ## What needs your approval
 

@@ -609,6 +609,22 @@ class ReviewFindingsTest(ExpiryCase):
             code, out = self.run_cli("add", stdin="title: Skip slow tests\nglobal: yes\nuntil: session\n")
             self.assertEqual(code, 0, out)
 
+    def test_list_and_similar_hide_another_sessions_rules(self):
+        # T12: delivery hid them, but `nsit list` and `nsit similar` showed them
+        self.start(SESSION)
+        self.start(OTHER)
+        os.environ[expiry.SESSION_VAR] = SESSION
+        code, out = self.run_cli("add", stdin="title: Use port 4000 for the dev server\nkeyword: port\nuntil: session\n")
+        self.assertEqual(code, 0, out)
+        rid = out.split()[2]
+        self.assertIn(rid, self.run_cli("list")[1])
+        self.assertIn(rid, self.run_cli("similar", "use port 4000 for the dev server")[1])
+        os.environ[expiry.SESSION_VAR] = OTHER
+        self.assertNotIn(rid, self.run_cli("list")[1])
+        self.assertNotIn(rid, self.run_cli("similar", "use port 4000 for the dev server")[1])
+        os.environ.pop(expiry.SESSION_VAR)  # the user's own terminal sees every rule
+        self.assertIn(rid, self.run_cli("list")[1])
+
     def test_an_invalid_date_is_unclear(self):
         self.hand_rule("R-aaaaaa", "date 2026-13-45")
         self.assertEqual(self.evaluate("R-aaaaaa", now=day("2027-01-01")).status, expiry.UNCLEAR)
