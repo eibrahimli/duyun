@@ -443,6 +443,64 @@ class AdoptTest(EnforceCase):
         self.assertIn("CLAUDE.md:3", reason(out))
         self.assertNotIn("release pipeline", reason(out))
 
+    def test_an_adopted_line_follows_its_files_paths_after_a_restart(self) -> None:
+        def deploy_md(folder: str) -> None:
+            self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "# Deploy", "",
+                           "Deploys go through the pipeline, so leave lock files alone.", rel=".claude/rules/deploy.md")
+        deploy_md("api")
+        code, text = self.nsit("adopt", ".claude/rules/deploy.md:7", stdin="forbid_path: **/*.lock\n")
+        self.assertEqual(code, 0, text)
+        perm = (self.mem / "permanent.md").read_bytes()
+        self.start()
+        self.assertEqual(decision(self.edit("api/x.lock", tool="Write")), "deny")
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "")
+        deploy_md("web")
+        self.session = OTHER
+        self.start()
+        self.assertEqual(decision(self.edit("api/x.lock", tool="Write")), "")
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "deny")
+        self.assertEqual((self.mem / "permanent.md").read_bytes(), perm, "permanent.md is never rewritten")
+        listed = self.nsit("list", session=OTHER)[1]
+        self.assertIn("scope paths web/**", listed)
+        self.assertNotIn("api/**", listed)
+
+    def test_an_adopted_line_whose_file_loses_its_paths_applies_everywhere(self) -> None:
+        self.claude_md("---", "paths:", '  - "api/**"', "---", "Deploys go through the pipeline.",
+                       rel=".claude/rules/deploy.md")
+        self.assertEqual(self.nsit("adopt", ".claude/rules/deploy.md:5", stdin="forbid_path: **/*.lock\n")[0], 0)
+        self.claude_md("Deploys go through the pipeline.", rel=".claude/rules/deploy.md")
+        self.start()
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "deny")
+
+    def test_an_adopted_files_paths_holding_a_secret_never_reach_state(self) -> None:
+        def deploy_md(folder: str) -> None:
+            self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "Deploys go through the pipeline.",
+                           rel=".claude/rules/deploy.md")
+        deploy_md("api")
+        self.assertEqual(self.nsit("adopt", ".claude/rules/deploy.md:5", stdin="forbid_path: **/*.lock\n")[0], 0)
+        self.start()
+        deploy_md(fake_secret())
+        self.session = OTHER
+        self.start()
+        state = (self.mem / ".state" / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn(fake_secret(), state)
+        self.assertEqual(decision(self.edit("api/x.lock", tool="Write")), "deny")  # the saved scope holds
+
+    def test_a_failed_check_keeps_the_scope_read_before(self) -> None:
+        def deploy_md(folder: str) -> None:
+            self.claude_md("---", "paths:", '  - "%s/**"' % folder, "---", "Deploys go through the pipeline.",
+                           rel=".claude/rules/deploy.md")
+        deploy_md("api")
+        self.assertEqual(self.nsit("adopt", ".claude/rules/deploy.md:5", stdin="forbid_path: **/*.lock\n")[0], 0)
+        deploy_md("web")
+        self.start()
+        deploy_md("docs")
+        self.session = OTHER
+        with mock.patch.object(secrets, "check", return_value=secrets.Verdict(secrets.FAILED, ())):
+            self.start()
+        self.assertEqual(decision(self.edit("web/x.lock", tool="Write")), "deny")
+        self.assertEqual(decision(self.edit("docs/x.lock", tool="Write")), "")
+
     def test_adopt_then_breach_a_memory_rule(self) -> None:
         self.rules(block("R-c0ffee", "Deploy only through CI", why="audit trail", scope="keywords deploy"))
         code, text = self.nsit("breach", "R-c0ffee")

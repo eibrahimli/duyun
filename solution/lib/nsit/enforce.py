@@ -14,7 +14,10 @@ the instruction-file secret gate.
 
 state.json ``enforce.written_by_hash`` holds the derived records, keyed by a hash of the
 file and the line hash: rule ID, ``FILE:LINE #hash``, the forbid globs and flags, never
-the line's text. ``enforce.unlinked_ids`` lists adopted rules whose line changed. The
+the line's text. ``enforce.unlinked_ids`` lists adopted rules whose line changed, and
+``enforce.scope_globs_by_id`` the path globs each adopted line's file applies to now (its
+folder and frontmatter ``paths:`` at the last SessionStart; [] for the whole project), so
+an adopted rule follows its file without permanent.md being rewritten. The
 session file's ``enforce`` holds approved exceptions and the watched tool calls.
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ if TYPE_CHECKING:  # store, globs, deliver and the rest load only where used
 KEY = "enforce"
 WRITTEN = "written_by_hash"
 UNLINKED = "unlinked_ids"
+SCOPES = "scope_globs_by_id"
 ALLOWED = "allowed_ids"
 WATCH = "watch_by_id"
 MAX_WATCH = 20          # tool calls watched per session (a paused call never reaches PostToolUse)
@@ -218,6 +222,7 @@ def with_written(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any
     try:
         state = env.read_state(root) if state is None else state
         unlinked = {x.lower() for x in _strs(_dict(state.get(KEY)).get(UNLINKED))}
+        rules = rescope(root, rules, state)
         derived = _to_rules(_records(state), rules)
     except Exception:  # noqa: BLE001 - delivery goes on with the memory rules
         return list(rules)
@@ -225,6 +230,59 @@ def with_written(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any
     out = [swap.get(r.id.lower(), r) for r in rules if r.id.lower() not in unlinked]
     have = {r.id.lower() for r in out}
     return out + [r for r in derived if r.kind == "written" and r.id.lower() not in have]
+
+
+def rescope(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = None) -> List[Any]:
+    """rules with each adopted instruction line scoped to the paths its file applies to
+    now, as SessionStart last read them, plus the commands given at adopt. A rule adopted
+    since then keeps the scope saved with it. Never raises."""
+    try:
+        state = env.read_state(root) if state is None else state
+        scopes = _dict(_dict(state.get(KEY)).get(SCOPES))
+    except Exception:  # noqa: BLE001 - the saved scopes still apply
+        return list(rules)
+    out = []
+    for r in rules:
+        found = next((v for k, v in scopes.items() if _same(k, r.id)), None) if r.source else None
+        if isinstance(found, list):
+            paths = tuple(_strs(found))
+            r = r._replace(scope=r.scope._replace(is_global=False, paths=paths)
+                           if paths or r.scope.commands or r.scope.keywords else type(r.scope)(True))
+        out.append(r)
+    return out
+
+
+def _file_globs(root: Path, adopted: Sequence[Any], unlinked: Sequence[str]) -> Optional[Dict[str, List[str]]]:
+    """Rule ID -> the path globs its adopted line's file applies to now ([] for the whole
+    project), for the rules still linked whose file can be read. Rules whose globs hold a
+    secret are left out; None if the secret check fails."""
+    from . import secrets, similar
+    gone = {x.lower() for x in unlinked}
+    out = {}  # type: Dict[str, List[str]]
+    for rule in adopted:
+        m = _SOURCE.match(rule.source.strip())
+        rel = similar.normalize_rel(m.group(1)) if m else None
+        if rule.id.lower() in gone or rel is None:
+            continue
+        lines = similar._read_lines(Path(root).resolve(), rel)
+        if lines is not None:
+            out[rule.id] = list(similar._file_scope(rel, lines).paths)
+    texts = [g for v in out.values() for g in v]
+    if not texts:
+        return out
+    verdict = secrets.check(texts, root)
+    if verdict.status == secrets.FAILED:
+        return None
+    if verdict.status == secrets.CLEAN:
+        return out
+    kept = {}
+    for rid, v in out.items():
+        status = secrets.check(v, root).status if v else secrets.CLEAN
+        if status == secrets.FAILED:
+            return None
+        if status == secrets.CLEAN:
+            kept[rid] = v
+    return kept
 
 
 def written_record(root: Path, rule_id: str) -> Optional[Tuple[str, Dict[str, Any]]]:
@@ -318,6 +376,10 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
         records = None
     adopted = [r for r in store.load(root).rules if r.source]
     unlinked, complete = _unlinked(root, adopted)
+    try:
+        scopes = _file_globs(root, adopted, unlinked) if complete else None
+    except Exception:  # noqa: BLE001 - keep the scopes read before
+        scopes = None
     newly = []  # type: List[str]
 
     def fn(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -346,7 +408,9 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
             now += [x for x in before if x.lower() in ids and x not in now]
         newly.extend(x for x in now if x.lower() not in known)
         rec[UNLINKED] = now
-        for k in (WRITTEN, UNLINKED):
+        if scopes is not None:
+            rec[SCOPES] = scopes
+        for k in (WRITTEN, UNLINKED, SCOPES):
             if not rec.get(k):
                 rec.pop(k, None)
         if rec:

@@ -731,7 +731,7 @@ def _cmd_list(root: Path, args: Sequence[str]) -> int:
     for notice in memory.notices:
         _write(notice)
     others = _others(memory)
-    memory = memory._replace(rules=[r for r in memory.rules if r.id.lower() not in others])
+    memory = memory._replace(rules=enforce.rescope(root, [r for r in memory.rules if r.id.lower() not in others]))
     written = [r for r in enforce.with_written(root, memory.rules) if r.kind == "written"]
     if not memory.rules and not written:
         _write("nsit: no rules yet.")
