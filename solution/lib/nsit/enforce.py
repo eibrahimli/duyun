@@ -41,7 +41,6 @@ BUDGET = 900            # characters of context this module adds outside a deny 
 _EDITS = frozenset({"Edit", "Write", "NotebookEdit"})
 _SHELL_WRITERS = frozenset({"tee", "cp", "mv", "rm", "truncate", "ln"})
 _IN_PLACE = frozenset({"sed", "perl"})
-_REMOVERS = frozenset({"rm", "mv"})  # also refused on a folder that holds the memory folder
 _PATH_VERBS = frozenset({"edit", "change", "touch", "delete"})
 _EMPH = r"(?:\*\*|__|\*|_)?"
 _CLEAR = re.compile(_EMPH + r"(?:never|don't|don’t|do\s+not|must\s+not)" + _EMPH + r"\s+"
@@ -50,10 +49,6 @@ _CLEAR = re.compile(_EMPH + r"(?:never|don't|don’t|do\s+not|must\s+not)" + _EM
 _CONDITION = re.compile(r"\b(?:unless|except|without|only|when|if|before|after)\b", re.I)
 _SOURCE = re.compile(r"(.+):([1-9][0-9]{0,8}) #([0-9a-f]{6,64})\Z")
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?\Z")
-# programs that run the command after them, and the option values they take
-_WRAPPERS = frozenset({"timeout", "nice", "xargs", "nohup", "env", "command", "exec", "sudo", "doas", "time",
-                       "stdbuf", "ionice", "caffeinate", "chronic", "unbuffer", "setsid", "taskpolicy"})
-_WRAPPER_ARG = re.compile(r"[0-9.]+[smhd]?\Z|(?:SIG)?[A-Z]{2,8}\Z|[A-Za-z_][A-Za-z0-9_]*=.*\Z|\{\}\Z")
 _UNPARSED_NSIT = re.compile(r"(?:\bnsit\b|\bcli\.py\b)[^\n]*\b(end|replace|allow)\b")
 _ASK = {
     "end": "ends a project rule (it moves to history)",
@@ -114,7 +109,7 @@ def clear_token(text: str) -> Optional[Tuple[str, str]]:
 def _scan(root: Path) -> Dict[str, Dict[str, Any]]:
     """Derived records by key: clear lines of readable instruction files (code blocks and
     frontmatter skipped), then memory rules written without forbid. A record whose globs
-    hold a secret, or can't be checked, is left out."""
+    hold a secret is left out; if the check fails, the scan raises."""
     from . import similar, store
     found = {}  # type: Dict[str, Dict[str, Any]]
     for entry in similar._instruction_entries(root):
@@ -434,6 +429,18 @@ def _sed_in_place(words: Sequence[str]) -> bool:
                or (w.startswith("-") and not w.startswith("--") and "i" in w[1:]) for w in words[1:])
 
 
+def _removed(name: str, words: Sequence[str], args: Sequence[str]) -> Set[str]:
+    """The arguments rm or mv takes away: every rm argument, and mv's sources (all but
+    the destination, which is the last argument unless -t names it)."""
+    if name == "rm":
+        return set(args)
+    if name != "mv":
+        return set()
+    if any(w == "-t" or w.startswith(("-t", "--target-directory")) for w in words[1:]):
+        return set(args)  # the destination is an option value; when unsure, all of them
+    return set(args[:-1])
+
+
 def _shell_writes_memory(root: Path, parts: Sequence[Any]) -> bool:
     """A write redirect (any fd) into the memory folder; tee, cp, mv, rm, truncate, ln,
     sed -i or perl -i naming a path there; dd of= into it; or rm or mv of a folder that
@@ -447,7 +454,8 @@ def _shell_writes_memory(root: Path, parts: Sequence[Any]) -> bool:
         name = os.path.basename(words[0])
         args = [w for w in words[1:] if not w.startswith("-")]
         if name in _SHELL_WRITERS or (name in _IN_PLACE and _sed_in_place(words)):
-            if any(_names_memory(root, w, part.folder, above=name in _REMOVERS) for w in args):
+            removed = _removed(name, words, args)
+            if any(_names_memory(root, w, part.folder, above=w in removed) for w in args):
                 return True
         if name == "dd" and any(w.startswith("of=") and _names_memory(root, w[3:], part.folder) for w in args):
             return True
@@ -456,20 +464,15 @@ def _shell_writes_memory(root: Path, parts: Sequence[Any]) -> bool:
 
 def nsit_subcommand(words: Sequence[str]) -> Optional[str]:
     """The nsit subcommand a parsed command runs, however nsit is called: bare, by path,
-    as `python3 … cli.py`, `python3 … bin/nsit` or `python3 -m nsit.cli`, and behind
-    wrappers such as timeout, nice, xargs or stdbuf."""
-    words = list(words)
-    k = 0
-    while k < len(words) and not _calls_nsit(words[k]):
-        w = words[k]
-        if not (os.path.basename(w) in _WRAPPERS or w.startswith("-") or _WRAPPER_ARG.match(w)):
-            return None
-        k += 1
-    if k >= len(words):
+    or as `python3 … cli.py`, `python3 … bin/nsit` or `python3 -m nsit.cli`. Wrappers
+    (timeout, nice, xargs, …) are already gone from a part's words (globs.WRAPPERS)."""
+    if not words:
         return None
-    name = os.path.basename(words[k])
-    rest = words[k + 1:]
+    name = os.path.basename(words[0])
+    rest = list(words[1:])
     if name != "nsit":
+        if not _PYTHON.match(name):
+            return None
         i = 0
         while i < len(rest) and rest[i].startswith("-") and rest[i] != "-m":
             i += 2 if rest[i] in ("-W", "-X", "-c") else 1
@@ -482,11 +485,6 @@ def nsit_subcommand(words: Sequence[str]) -> Optional[str]:
         else:
             return None
     return next((w for w in rest if not w.startswith("-")), None)
-
-
-def _calls_nsit(word: str) -> bool:
-    name = os.path.basename(word)
-    return name == "nsit" or bool(_PYTHON.match(name))
 
 
 def _ask_reason(subs: Iterable[str]) -> Optional[str]:

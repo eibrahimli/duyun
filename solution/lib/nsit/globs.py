@@ -37,7 +37,10 @@ MAX_COMMAND = 1024 * 1024
 FOLD_CASE = sys.platform in ("darwin", "win32")
 
 # Prefixes that run the command after them, and shell words that start a command.
-WRAPPERS = frozenset({"sudo", "env", "command", "exec", "time", "nohup"})
+WRAPPERS = frozenset({"sudo", "env", "command", "exec", "time", "nohup", "timeout", "nice", "stdbuf", "xargs",
+                      "ionice", "doas", "setsid", "caffeinate", "taskpolicy", "chronic", "unbuffer"})
+# Positional words a wrapper takes before the command (timeout DURATION).
+_WRAPPER_POSITIONAL = {"timeout": 1}
 _WRAPPER_ARGS = {
     "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-T", "-D", "-R",
                    "--user", "--group", "--host", "--prompt", "--chdir", "--other-user"}),
@@ -46,6 +49,19 @@ _WRAPPER_ARGS = {
     "time": frozenset({"-f", "-o"}),
     "command": frozenset(),
     "nohup": frozenset(),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "xargs": frozenset({"-I", "-i", "-n", "-P", "-d", "-a", "-L", "-l", "-s", "-E", "-e", "--max-args",
+                        "--max-procs", "--delimiter", "--arg-file", "--max-lines", "--max-chars", "--eof",
+                        "--replace"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+    "doas": frozenset({"-u", "-C"}),
+    "setsid": frozenset(),
+    "caffeinate": frozenset({"-t", "-w"}),
+    "taskpolicy": frozenset({"-c", "-d", "-g", "-t", "-l", "-p"}),
+    "chronic": frozenset(),
+    "unbuffer": frozenset(),
 }
 # Options with which a wrapper runs no command: short letters, long names.
 _NO_RUN = {
@@ -658,6 +674,9 @@ def _after_wrapper(name: str, toks: List[List[Any]], i: int,
             i += 1
         if split and name == "env" and flag in ("-S", "--split-string") and value:
             toks, i, split = _split_string(value) + toks[i:], 0, False
+    for _ in range(_WRAPPER_POSITIONAL.get(name, 0)):
+        if i < len(toks) and toks[i][1] == "w":
+            i += 1
     return toks, i
 
 

@@ -638,7 +638,13 @@ class ReviewFindingsTest(EnforceCase):
                         "perl -pi -e s/a/b/ .claude/project-memory/permanent.md"):
             with self.subTest(command=command):
                 self.assertEqual(decision(self.pre(command)), "deny")
-        for command in ("make 2>&1", "echo x > out.txt", "rm -rf build", "cp .claude/settings.json /tmp/x"):
+        for command in ("timeout 5 rm -rf .claude", "nice -n 5 rm -f .claude/project-memory/permanent.md",
+                        "mv .claude/project-memory/permanent.md .", "mv -t /tmp .claude"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "deny")
+        for command in ("make 2>&1", "echo x > out.txt", "rm -rf build", "cp .claude/settings.json /tmp/x",
+                        "mv ../notes.txt .", "mv a.txt ./", "mv /tmp/settings.json .claude/",
+                        "cp /tmp/x .claude/"):
             with self.subTest(command=command):
                 self.assertEqual(decision(self.pre(command)), "")
 
@@ -674,6 +680,18 @@ class ReviewFindingsTest(EnforceCase):
                         "env NSIT_X=1 nsit allow R-1", "timeout -s KILL 5 nsit end R-1 --reason y", "stdbuf -oL nsit end R-1 --reason y"):
             with self.subTest(command=command):
                 self.assertEqual(decision(self.pre(command)), "ask")
+        for command in ("xargs -d x nsit allow < ids", "doas -u root nsit end R-1 --reason y"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "ask")
+        for command in ("timeout 5 python3 build.py end", "nice make replace", "echo nsit end"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "")
+
+    def test_a_wrapper_does_not_hide_a_forbidden_command(self) -> None:
+        self.rules(self.BLOCKING)
+        self.start()
+        self.assertEqual(decision(self.pre("timeout 60 npm install")), "deny")
+        self.assertEqual(decision(self.pre("nice -n 10 npm install")), "deny")
 
     def test_a_git_failure_does_not_unlink_adopted_rules(self) -> None:
         self.init_repo()
