@@ -350,10 +350,11 @@ def _clear_stopped(root: Path, ids: Sequence[str]) -> None:
         pass
 
 
-def _rules(root: Path) -> Tuple[List[Any], List[str]]:
-    from . import store
+def _rules(root: Path, session: Optional[str]) -> Tuple[List[Any], List[str]]:
+    """Active rules, without another session's `until: session` rules (T08)."""
+    from . import expiry, store
     memory = store.load(root)
-    return list(memory.rules), list(memory.notices)
+    return [r for r in memory.rules if expiry.applies(r, session)], list(memory.notices)
 
 
 # ---------------------------------------------------------------- SessionStart and prompts
@@ -412,7 +413,7 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
     session = _session(payload)
     source = payload.get("source")
     stopped = _stopped(root)
-    rules, notices = _rules(root)
+    rules, notices = _rules(root, session)
     items, ids = _start_items(rules, notices, None, START_BUDGET)
     if session is not None:
         checked = env.read_state(root, session).get("deliver", {})
@@ -452,7 +453,7 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     prompt = prompt[:MAX_PROMPT] if isinstance(prompt, str) else ""
     text = " ".join(prompt.lower().split())  # a keyword may wrap across lines
     stopped = _stopped(root)
-    rules, notices = _rules(root)
+    rules, notices = _rules(root, session)
     rec = env.read_state(root, session).get("deliver")
     rec = rec if isinstance(rec, dict) else {}
     pending = rec.get("resume_pending") is True
@@ -561,7 +562,7 @@ def on_pre_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]
     session = _session(payload)
     if session is None or not isinstance(tool, str) or (tool != "Read" and tool not in _TOOLS):
         return None
-    rules, _ = _rules(root)
+    rules, _ = _rules(root, session)
     if not rules:
         return None
     target = None  # type: Optional[str]
@@ -671,7 +672,7 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
     # when the status proves nothing either way
     adds = [i for i, p in enumerate(parts)
             if _is_git_add(p) and (p.joiner != "||" or i in ok or unfinished)]
-    reqs = _requires(_rules(root)[0]) if ok else []
+    reqs = _requires(_rules(root, session)[0]) if ok else []
     done = []  # type: List[Tuple[int, List[str]]]
     for i in sorted(ok):
         keys = [_done_key(root, q, parts[i].folder) for q in reqs if globs.match_command(q, parts[i])]

@@ -1,0 +1,649 @@
+"""Temporary rules: decide from git and the disk whether a rule's ``until:`` condition
+holds, end the rule with its evidence, and clean up a session at its end.
+
+Kinds of ``until:``
+  merged <branch-glob> [-> <target>] [(<target> at <commit>)]
+  exists <path> | missing <path> | date YYYY-MM-DD | session <id> | manual
+
+Evidence is commit IDs and ancestry only, never commit or author dates. When it is
+unclear, the rule stays. ``merged`` expires only when the latest tip of every matching
+branch (current, or last seen if deleted) is in the target, and each tip's merge is
+proven to come after the rule: a merge commit after the rule's recorded target commit
+has the tip in a later parent's history but not in its first parent's, or an earlier
+check saw the tip, or an ancestor of it, outside the target.
+
+state.json keeps, per rule, under ``expiry.obs_by_rule``: the target's commits when the
+rule was first observed, each matching branch's last tip, the last tip seen outside the
+target, and the evidence hash ``nsit keep`` silenced. Each session file keeps the IDs
+whose partial-evidence notice it showed. Commit IDs, branch names, IDs and hashes only.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import time
+from collections import namedtuple
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from . import env
+
+if TYPE_CHECKING:  # store and globs load only where used
+    from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+Outcome = namedtuple("Outcome", "status evidence")
+Outcome.__doc__ = ("status: active (the condition clearly doesn't hold), expired, or unclear. evidence: why it "
+                   "expired; for unclear, the partial evidence worth a notice, or None.")
+ACTIVE, EXPIRED, UNCLEAR = "active", "expired", "unclear"
+
+SESSION_VAR = "NSIT_SESSION_ID"   # exported at SessionStart, so `nsit add` can tie a rule to its session
+KEY = "expiry"
+OBS = "obs_by_rule"
+TIPS = "tip_commit_by_branch"
+OUTSIDE = "outside_commit_by_branch"
+TARGETS = "target_commits"
+KEPT = "kept_hash"
+NOTICED = "noticed_ids"
+BY = "nsit"
+MAX_BRANCHES = 50                 # matching branches looked at, and remembered, per rule
+MAX_WALK = 5000                   # commits after the rule walked to find the merge
+GIT_MOVES = frozenset("merge pull fetch push checkout switch rebase reset commit".split())
+_GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_FULL = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_ABBREV = re.compile(r"[0-9a-f]{4,64}\Z")
+_MERGED = re.compile(r"merged\s+(\S+?)(?:\s*->\s*(\S+?))?(?:\s*\(\s*(\S+)\s+at\s+([0-9a-fA-F]{4,64})\s*\))?\s*\Z",
+                     re.I)
+_PATH = re.compile(r"(exists|missing)\s+(.+?)\s*\Z", re.I)
+_DATE = re.compile(r"date\s+(\d{4}-\d{2}-\d{2})\s*\Z", re.I)
+_SESSION = re.compile(r"session(?:\s+(\S+))?\s*\Z", re.I)
+_REASON = re.compile(r"[a-z_]{1,40}\Z")
+
+
+# ---------------------------------------------------------------- the until line
+
+def parse_until(text: Optional[str]) -> Optional[Tuple[str, ...]]:
+    """(kind, ...) from an until line, or None if it isn't one nsit understands:
+    ("merged", glob, target or None, recorded target name or None, commit or None),
+    ("exists" | "missing", path), ("date", YYYY-MM-DD), ("session", id or None), ("manual",)."""
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.replace("`", " ").split())
+    m = _MERGED.match(text)
+    if m:
+        return ("merged", m.group(1), m.group(2), m.group(3), m.group(4).lower() if m.group(4) else None)
+    m = _PATH.match(text)
+    if m:
+        return (m.group(1).lower(), m.group(2).strip("'\""))
+    m = _DATE.match(text)
+    if m:
+        return ("date", m.group(1))
+    m = _SESSION.match(text)
+    if m:
+        return ("session", m.group(1))
+    if text.lower() == "manual":
+        return ("manual",)
+    return None
+
+
+def applies(rule: Any, session: Optional[str]) -> bool:
+    """False for a `session` rule of another session: it applies only in its own."""
+    parsed = parse_until(rule.until) if rule.until else None
+    return not (parsed and parsed[0] == "session" and parsed[1] and parsed[1] != session)
+
+
+# ---------------------------------------------------------------- git
+
+def _refs(root: Path) -> Optional[List[Tuple[str, str, str]]]:
+    """(commit, symref target, ref name) for local and remote-tracking branches."""
+    out = env.run_git(root, "for-each-ref", "--format=%(objectname)%00%(symref)%00%(refname)",
+                      "refs/heads", "refs/remotes")
+    if out is None:
+        return None
+    rows = []
+    for line in out.split("\n"):
+        parts = line.split("\0")
+        if len(parts) == 3 and _FULL.match(parts[0]):
+            rows.append((parts[0], parts[1], parts[2]))
+    return rows
+
+
+def _default_target(rows: Sequence[Tuple[str, str, str]]) -> Optional[str]:
+    """origin/HEAD's branch, else main, else master."""
+    names = {name for _c, _s, name in rows}
+    for _c, sym, name in rows:
+        if name == "refs/remotes/origin/HEAD" and sym.startswith("refs/remotes/origin/"):
+            return sym[len("refs/remotes/origin/"):]
+    for cand in ("main", "master"):
+        if "refs/heads/" + cand in names or "refs/remotes/origin/" + cand in names:
+            return cand
+    return None
+
+
+def _target_names(target: str) -> List[str]:
+    """The target's local branch and its remote-tracking branch (origin)."""
+    names = ["refs/heads/" + target, "refs/remotes/origin/" + target]
+    if "/" in target:
+        names.append("refs/remotes/" + target)
+    return names
+
+
+def _target_commits(rows: Sequence[Tuple[str, str, str]], target: str) -> List[str]:
+    by_name = {name: commit for commit, sym, name in rows if not sym}
+    out = []  # type: List[str]
+    for name in _target_names(target):
+        commit = by_name.get(name)
+        if commit and commit not in out:
+            out.append(commit)
+    return out
+
+
+def _branches(rows: Sequence[Tuple[str, str, str]], glob: str, target: str) -> Dict[str, str]:
+    """Matching local and origin branches (not the target), as {short name: tip}."""
+    from . import globs
+    skip = set(_target_names(target))
+    found = {}  # type: Dict[str, str]
+    for commit, sym, name in rows:
+        if sym or name in skip:
+            continue
+        if name.startswith("refs/heads/"):
+            short = branch = name[len("refs/heads/"):]
+        elif name.startswith("refs/remotes/origin/"):
+            branch = name[len("refs/remotes/origin/"):]
+            short = "origin/" + branch
+        else:
+            continue
+        if branch == "HEAD" or not env._is_branch(short):
+            continue
+        if globs.match_path(glob, branch, fold=False):
+            found[short] = commit
+            if len(found) >= MAX_BRANCHES:
+                break
+    return found
+
+
+def _in(root: Path, commit: str, tops: Sequence[str]) -> Optional[bool]:
+    """Whether commit is one of tops or in their history; None if git can't tell."""
+    out = env.run_git(root, "rev-list", "--max-count=1", commit, "--not", *tops, "--")
+    return None if out is None else not out.strip()
+
+
+def _resolve(root: Path, commit: Optional[str]) -> Optional[str]:
+    if not commit or not _ABBREV.match(commit):
+        return None
+    out = env.run_git(root, "rev-parse", "-q", "--verify", commit + "^{commit}")
+    full = out.strip() if out else ""
+    return full if _FULL.match(full) else None
+
+
+def _merging(root: Path) -> bool:
+    out = env.run_git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    return bool(out and out.strip())
+
+
+def _walk(root: Path, tops: Sequence[str], bottoms: Sequence[str]) -> Optional[List[Tuple[str, List[str]]]]:
+    """Commits in tops' history but not bottoms', children before parents, with their
+    parents; None if git fails or there are too many."""
+    out = env.run_git(root, "rev-list", "--topo-order", "--parents", "--max-count=%d" % (MAX_WALK + 1),
+                      *tops, "--not", *bottoms, "--", timeout=10.0)
+    if out is None:
+        return None
+    rows = []
+    for line in out.split("\n"):
+        ids = line.split()
+        if ids and all(_FULL.match(i) for i in ids):
+            rows.append((ids[0], ids[1:]))
+    return rows if len(rows) <= MAX_WALK else None
+
+
+def _merge_for(walk: Sequence[Tuple[str, List[str]]], tip: str) -> Optional[str]:
+    """The oldest merge in walk that has tip in a later parent's history but not in its
+    first parent's. Parents outside walk are in the bottoms' history, so without tip."""
+    reach = set()  # type: Set[str]
+    found = None
+    for commit, parents in reversed(walk):  # parents first
+        if commit == tip or any(p in reach for p in parents):
+            reach.add(commit)
+        if found is None and len(parents) > 1 and parents[0] not in reach \
+                and any(p in reach for p in parents[1:]):
+            found = commit
+    return found
+
+
+# ---------------------------------------------------------------- observations
+
+def _obs(state: Dict[str, Any], rid: str) -> Dict[str, Any]:
+    """This rule's observation record inside state (created, and repaired, in place)."""
+    rec = state.get(KEY)
+    if not isinstance(rec, dict):
+        rec = state[KEY] = {}
+    by = rec.get(OBS)
+    if not isinstance(by, dict):
+        by = rec[OBS] = {}
+    obs = by.get(rid)
+    if not isinstance(obs, dict):
+        obs = by[rid] = {}
+    return obs
+
+
+def _commit_map(value: Any) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(k, str) and env._is_branch(k)
+            and isinstance(v, str) and _FULL.match(v)}
+
+
+def _commits(value: Any) -> List[str]:
+    return [v for v in value if isinstance(v, str) and _FULL.match(v)] if isinstance(value, list) else []
+
+
+def _short(commit: str) -> str:
+    return commit[:12]
+
+
+def _names(names: Sequence[str]) -> str:
+    return ", ".join("`%s`" % n for n in sorted(names))
+
+
+def _merged(root: Path, rid: str, glob: str, target: Optional[str], recorded: Optional[str],
+            state: Dict[str, Any]) -> Outcome:
+    rows = _refs(root)
+    if rows is None or _merging(root):
+        return Outcome(UNCLEAR, None)
+    target = target or _default_target(rows)
+    tops = _target_commits(rows, target) if target else []
+    if not tops:
+        return Outcome(UNCLEAR, None)
+    obs = _obs(state, rid)
+    seen = _commit_map(obs.get(TIPS))
+    outside = _commit_map(obs.get(OUTSIDE))
+    bottoms = _commits(obs.get(TARGETS))
+    current = _branches(rows, glob, target)
+    tips = dict(seen)
+    tips.update(current)
+    deleted = sorted(n for n in seen if n not in current)
+    inside = {}  # type: Dict[str, bool]
+    for tip in set(tips.values()):
+        result = _in(root, tip, tops)
+        if result is None:
+            return Outcome(UNCLEAR, None)
+        inside[tip] = result
+    # record what this check saw
+    if not bottoms:
+        obs[TARGETS] = list(tops)
+    if tips:
+        keep = sorted(tips, key=lambda n: (n not in current, n))[:MAX_BRANCHES]
+        obs[TIPS] = {n: tips[n] for n in keep}
+        new_outside = dict(outside)
+        new_outside.update({n: tips[n] for n in keep if not inside[tips[n]]})
+        obs[OUTSIDE] = {n: c for n, c in new_outside.items() if n in obs[TIPS]}
+    if not tips:
+        return Outcome(UNCLEAR, None)
+    out_now = sorted(n for n, c in tips.items() if not inside[c])
+    if out_now:
+        gone = [n for n in out_now if n in deleted]
+        if gone:
+            return Outcome(UNCLEAR, "branch %s was deleted, and its last tip %s is not in `%s` (a squash merge, "
+                                    "or abandoned work)" % (_names(gone), _short(tips[gone[0]]), target))
+        return Outcome(ACTIVE, None)
+    # every tip is in the target: prove each merge came after the rule
+    recorded_full = _resolve(root, recorded) if recorded else None
+    bottoms = list(dict.fromkeys(([recorded_full] if recorded_full else []) + bottoms))
+    walk = None  # type: Optional[List[Tuple[str, List[str]]]]
+    if bottoms:
+        walk = _walk(root, tops, bottoms)
+        if walk is None and recorded_full and len(bottoms) > 1:
+            walk = _walk(root, tops, [recorded_full])
+    proofs = []
+    unproven = []
+    by_tip = {}  # type: Dict[str, List[str]]
+    for name, tip in tips.items():
+        by_tip.setdefault(tip, []).append(name)
+    for tip, names in sorted(by_tip.items(), key=lambda x: sorted(x[1])):
+        merge = _merge_for(walk, tip) if walk else None
+        if merge:
+            proofs.append("%s at %s is in `%s` through merge %s" % (_names(names), _short(tip), target,
+                                                                      _short(merge)))
+            continue
+        seen_out = next((c for c in sorted(set(outside.values())) if _in(root, c, [tip])), None)
+        if seen_out:
+            proofs.append("%s at %s is in `%s`, and was seen outside it at %s" % (
+                _names(names), _short(tip), target, _short(seen_out)))
+            continue
+        unproven.append((names, tip))
+    if not unproven:
+        return Outcome(EXPIRED, "; ".join(proofs))
+    names, tip = unproven[0]
+    gone = [n for n in names if n in deleted]
+    return Outcome(UNCLEAR, "%s%s at %s is in `%s`, but nothing proves it was merged after the rule (a "
+                            "fast-forward nsit never saw, or a branch with no commits of its own)" % (
+                                _names(names), " (deleted)" if gone else "", _short(tip), target))
+
+
+def _rel(text: str) -> Optional[str]:
+    path = text.strip().strip("`'\"")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.rstrip("/")
+    if not path or path.startswith(("/", "~")) or any(s == ".." for s in path.split("/")) \
+            or re.search(r"[\x00-\x1f\x7f]", path):
+        return None
+    return path
+
+
+def _path(root: Path, kind: str, text: str) -> Outcome:
+    rel = _rel(text)
+    if rel is None:
+        return Outcome(UNCLEAR, None)
+    on_disk = os.path.lexists(os.path.join(str(root), rel))
+    top = env.run_git(root, "rev-parse", "--is-inside-work-tree")
+    in_repo = top is not None and top.strip() == "true"
+    if in_repo:
+        out = env.run_git(root, "ls-files", "-z", "--cached", "--", ":(literal)" + rel)
+        if out is None:
+            return Outcome(UNCLEAR, None)
+        indexed = bool(out)
+        where = "on disk and in git's index"
+    else:
+        indexed = on_disk
+        where = "on disk"
+    if on_disk != indexed:
+        return Outcome(UNCLEAR, None)  # untracked, or deleted but not staged
+    if kind == "exists":
+        return Outcome(EXPIRED, "`%s` exists %s" % (rel, where)) if on_disk else Outcome(ACTIVE, None)
+    return Outcome(EXPIRED, "`%s` is gone from %s" % (rel, "disk and git's index" if in_repo else "disk")) \
+        if not on_disk else Outcome(ACTIVE, None)
+
+
+def _session_ended(root: Path, sid: str) -> Optional[bool]:
+    try:
+        sd = env._state_dir(root, create=False)
+    except env.Unsafe:
+        return None
+    if sd is None:
+        return None
+    return not os.path.lexists(str(sd / env._state_name(sid)))
+
+
+def evaluate(root: Path, rule: Any, state: Dict[str, Any], now: Optional[float] = None,
+             session: Optional[str] = None) -> Outcome:
+    """Whether rule's until condition holds. Records what a merged check saw in state
+    (in place, under ``expiry.obs_by_rule``); the caller saves it. session: the current
+    session's ID; now: the time, for dates."""
+    parsed = parse_until(rule.until)
+    if parsed is None:
+        return Outcome(UNCLEAR, None)
+    kind = parsed[0]
+    if kind == "manual":
+        return Outcome(ACTIVE, None)
+    if kind == "date":
+        today = time.strftime("%Y-%m-%d", time.localtime(time.time() if now is None else now))
+        if today > parsed[1]:
+            return Outcome(EXPIRED, "the date %s has passed (today is %s)" % (parsed[1], today))
+        return Outcome(ACTIVE, None)
+    if kind == "session":
+        sid = parsed[1]
+        if not sid or not env._SESSION_ID.match(sid):
+            return Outcome(UNCLEAR, None)
+        if sid == session:
+            return Outcome(ACTIVE, None)
+        ended = _session_ended(Path(root), sid)
+        if ended:
+            return Outcome(EXPIRED, "session %s has ended" % sid)
+        return Outcome(ACTIVE if ended is False else UNCLEAR, None)
+    if kind in ("exists", "missing"):
+        return _path(Path(root), kind, parsed[1])
+    _k, glob, target, _name, recorded = parsed
+    return _merged(Path(root), rule.id, glob, target, recorded, state)
+
+
+def _evidence_hash(evidence: str) -> str:
+    return hashlib.sha256(evidence.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def _save(root: Path, ours: Dict[str, Dict[str, Any]], ended: Sequence[str] = ()) -> None:
+    """Merge this check's observations into state.json, and forget ended rules."""
+    if not ours and not ended:
+        return
+
+    def fn(state: Dict[str, Any]) -> Dict[str, Any]:
+        rec = state.get(KEY) if isinstance(state.get(KEY), dict) else {}
+        by = rec.get(OBS) if isinstance(rec.get(OBS), dict) else {}
+        for rid, mine in ours.items():
+            theirs = by.get(rid) if isinstance(by.get(rid), dict) else {}
+            merged = dict(theirs)
+            for key in (TIPS, OUTSIDE):
+                values = _commit_map(theirs.get(key))
+                values.update(_commit_map(mine.get(key)))
+                if values:
+                    merged[key] = dict(sorted(values.items())[:MAX_BRANCHES])
+            if not _commits(theirs.get(TARGETS)) and _commits(mine.get(TARGETS)):
+                merged[TARGETS] = _commits(mine.get(TARGETS))
+            if isinstance(mine.get(KEPT), str):
+                merged[KEPT] = mine[KEPT]
+            if merged:
+                by[rid] = merged
+        for rid in ended:
+            by.pop(rid, None)
+        if by:
+            rec[OBS] = by
+        else:
+            rec.pop(OBS, None)
+        if rec:
+            state[KEY] = rec
+        else:
+            state.pop(KEY, None)
+        return state
+    try:
+        env.update_state(root, fn)
+    except (env.Unsafe, ValueError, OSError, RuntimeError):
+        pass  # observations are best effort: the next check looks again
+
+
+def _kept(state: Dict[str, Any], rid: str, evidence: str) -> bool:
+    rec = state.get(KEY)
+    by = rec.get(OBS) if isinstance(rec, dict) else None
+    obs = by.get(rid) if isinstance(by, dict) else None
+    return isinstance(obs, dict) and obs.get(KEPT) == _evidence_hash(evidence)
+
+
+def _end(root: Path, rule: Any, evidence: str) -> bool:
+    from . import store
+    try:
+        store.end(root, rule.id, "expired: its until condition is met", BY, evidence=evidence)
+    except store.Refused:  # already ended elsewhere, or the secret check failed: the next check tries again
+        return False
+    return True
+
+
+def check(root: Path, session: Optional[str] = None, now: Optional[float] = None,
+          ids: Optional[Sequence[str]] = None) -> Tuple[List[Tuple[Any, str]], List[Tuple[Any, str]]]:
+    """Check every rule with an until line (or only ids), end those whose condition
+    holds, and save the observations. Returns (ended, partial): (rule, evidence) pairs;
+    partial leaves out notices `nsit keep` silenced."""
+    from . import store
+    root = Path(root)
+    wanted = {i.lower() for i in ids} if ids is not None else None
+    rules = [r for r in store.load(root).rules if r.until and (wanted is None or r.id.lower() in wanted)]
+    if not rules:
+        return [], []
+    state = env.read_state(root)
+    ended, partial = [], []
+    for rule in rules:
+        outcome = evaluate(root, rule, state, now=now, session=session)
+        if outcome.status == EXPIRED and _end(root, rule, outcome.evidence):
+            ended.append((rule, outcome.evidence))
+        elif outcome.status == UNCLEAR and outcome.evidence and not _kept(state, rule.id, outcome.evidence):
+            partial.append((rule, outcome.evidence))
+    by = state.get(KEY, {}).get(OBS, {})
+    done = {r.id for r, _ in ended}
+    _save(root, {r.id: by[r.id] for r in rules if r.id in by and r.id not in done}, sorted(done))
+    return ended, partial
+
+
+def observe(root: Path, rule: Any) -> None:
+    """Record what the rule's condition looks like now (at `nsit add`)."""
+    if parse_until(rule.until) is None:
+        return
+    state = {}  # type: Dict[str, Any]
+    evaluate(Path(root), rule, state)
+    obs = state.get(KEY, {}).get(OBS, {}).get(rule.id)
+    if obs:
+        _save(Path(root), {rule.id: obs})
+
+
+def keep(root: Path, rule: Any) -> bool:
+    """Silence the rule's partial-evidence notice until the evidence changes. False if
+    there is no such notice now."""
+    root = Path(root)
+    state = env.read_state(root)
+    outcome = evaluate(root, rule, state)
+    obs = state.get(KEY, {}).get(OBS, {}).get(rule.id) or {}
+    if outcome.status != UNCLEAR or not outcome.evidence:
+        if obs:
+            _save(root, {rule.id: obs})
+        return False
+    obs = dict(obs)
+    obs[KEPT] = _evidence_hash(outcome.evidence)
+    _save(root, {rule.id: obs})
+    return True
+
+
+def forget(root: Path, rule_id: str) -> None:
+    """Drop an ended rule's observations."""
+    _save(Path(root), {}, [rule_id])
+
+
+def merged_until(root: Path, glob: str, target: Optional[str]) -> str:
+    """The until line `nsit add` stores: the target filled in (origin/HEAD, else main or
+    master) and its current commit recorded, when git knows them."""
+    rows = _refs(Path(root)) or []
+    target = target or _default_target(rows)
+    if not target:
+        return "merged %s" % glob
+    tops = _target_commits(rows, target)
+    if not tops:
+        return "merged %s -> %s" % (glob, target)
+    return "merged %s -> %s (%s at %s)" % (glob, target, target, _short(tops[0]))
+
+
+# ---------------------------------------------------------------- hooks
+
+def _session(payload: Dict[str, Any]) -> Optional[str]:
+    sid = payload.get("session_id")
+    return sid if isinstance(sid, str) and env._SESSION_ID.match(sid) else None
+
+
+def moves_refs(command: str, cwd: Optional[str]) -> bool:
+    """Whether a shell command runs a git subcommand that can move refs or the index."""
+    from . import globs
+    parts = globs.command_parts(command, cwd)
+    for part in parts or ():
+        words = part.words
+        if not words or words[0] != "git":
+            continue
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in _GIT_OPTS_WITH_VALUE else 1
+        if i < len(words) and words[i] in GIT_MOVES:
+            return True
+    return False
+
+
+def _report(root: Path, session: Optional[str], ended: Sequence[Tuple[Any, str]],
+            partial: Sequence[Tuple[Any, str]]) -> Optional[Dict[str, Any]]:
+    """Context for Claude and a notice for the user; each partial notice once per session."""
+    if partial and session is not None:
+        shown = []  # type: List[str]
+
+        def fn(state: Dict[str, Any]) -> Dict[str, Any]:
+            rec = state.get(KEY) if isinstance(state.get(KEY), dict) else {}
+            have = [x for x in rec.get(NOTICED, []) if isinstance(x, str)] if isinstance(rec.get(NOTICED), list) else []
+            for rule, _ev in partial:
+                if rule.id not in have:
+                    have.append(rule.id)
+                    shown.append(rule.id)
+            rec[NOTICED] = have
+            state[KEY] = rec
+            return state
+        try:
+            env.update_state(root, fn, session=session)
+        except (env.Unsafe, ValueError, OSError, RuntimeError):
+            shown = []
+        partial = [(r, ev) for r, ev in partial if r.id in shown]
+    else:
+        partial = []
+    context = []
+    notices = []
+    for rule, evidence in ended:
+        context.append("[nsit] Rule %s has ended: its condition (until: %s) is met: %s. It moved to "
+                       "history.md and no longer applies." % (rule.id, " ".join(rule.until.split()), evidence))
+        notices.append("nsit: rule %s ended automatically: %s." % (rule.id, evidence))
+    for rule, evidence in partial:
+        context.append("[nsit] Rule %s (until: %s) may be over: %s. If the user confirms the work is done, end "
+                       "it with their OK: `nsit end %s --reason \"...\"`. To silence this until the evidence "
+                       "changes, run `nsit keep %s`." % (rule.id, " ".join(rule.until.split()), evidence,
+                                                         rule.id, rule.id))
+    if not context:
+        return None
+    out = {"context": context}  # type: Dict[str, Any]
+    if notices:
+        out["notice"] = notices
+    return out
+
+
+def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
+    session = _session(payload)
+    if session is not None:
+        env.export_var(SESSION_VAR, session)
+    ended, partial = check(root, session=session)
+    return _report(root, session, ended, partial)
+
+
+def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
+    if payload.get("tool_name") != "Bash":
+        return None
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) else None
+    cwd = payload.get("cwd")
+    if not isinstance(command, str) or not moves_refs(command, cwd if isinstance(cwd, str) else None):
+        return None
+    session = _session(payload)
+    ended, partial = check(root, session=session)
+    return _report(root, session, ended, partial)
+
+
+def on_session_end(payload: Dict[str, Any], root: Path) -> None:
+    """End this session's `session` rules, then delete its session file (also on /clear)."""
+    from . import store
+    session = _session(payload)
+    if session is None:
+        return None
+    reason = payload.get("reason")
+    reason = reason if isinstance(reason, str) and _REASON.match(reason) else "unknown"
+    for rule in store.load(root).rules:
+        parsed = parse_until(rule.until) if rule.until else None
+        if parsed and parsed[0] == "session" and parsed[1] == session:
+            try:
+                store.end(root, rule.id, "expired: its session ended", BY,
+                          evidence="session %s ended (%s)" % (session, reason))
+            except store.Refused:
+                pass  # the next SessionStart ends it, once this session's file is gone
+    _remove_session_file(root, session)
+    return None
+
+
+def _remove_session_file(root: Path, session: str) -> None:
+    """Delete .state/session-<id>.json under the state lock; a symlink goes as a link."""
+    name = env._state_name(session)
+
+    def op() -> None:
+        sd = env._state_dir(Path(root), create=False)
+        if sd is None:
+            return
+        with env._lock(sd, exclusive=True):
+            try:
+                os.unlink(str(sd / name))
+            except FileNotFoundError:
+                pass
+    env._guarded(Path(root), op)
