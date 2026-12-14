@@ -691,9 +691,11 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
         left = _strs(rec.get(ALLOWED))
         seen = deliver.shown(state, agent)
         excused = [r for r, _ in hits if r.id not in gone and any(_same(x, r.id) for x in left)]
+        # one exception covers one action: a command breaking the rule twice is denied whole
+        split = [r.id for r, idx in hits if r in excused and len(idx) > 1]
         blocked = [(r, todo) for r, todo in ready if r not in excused]
         pausing = [r for r, _ in every if r.id not in seen and r not in excused]
-        used = [] if blocked or pausing else [r.id for r in excused]
+        used = [] if blocked or pausing or split else [r.id for r in excused]
         # an excused rule whose exception waits for the retry is still denied now, so the
         # call never runs on a pause that delivery might not get to save
         held = [r.id for r in excused if r.id not in used and any(r is x for x, _ in ready)]
@@ -704,7 +706,7 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
             rec.pop(ALLOWED, None)
         watch = [(r, idx) for r, idx in hits
                  if r.enforce != "block" and r.id not in gone and r.id not in used and r.id in seen]
-        if watch and tool_use and not blocked:
+        if watch and tool_use and not blocked and not split:
             watched = _dict(rec.get(WATCH))
             seq = (rec.get("seq") if isinstance(rec.get("seq"), int) else 0) + 1
             rec["seq"] = seq
@@ -719,13 +721,14 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
             state[KEY] = rec
         # a blocked or excused rule counts as shown, so delivery doesn't pause for it too
         deliver._mark(deliver._track(state), agent, [r.id for r, _ in blocked] + used)
-        box.update(blocked=blocked, used=used, held=held)
+        box.update(blocked=blocked, used=used, held=held, split=split)
         return state
     try:
         env.update_state(root, change, session=session)
     except (env.Unsafe, ValueError, OSError, RuntimeError):
         box = {"blocked": ready, "used": []}  # nothing saved: no exception is used, and blocks stand
     blocked, used, held = box.get("blocked") or [], box.get("used") or [], box.get("held") or []
+    split = box.get("split") or []
     for rid in used:  # used up in the session file first, then recorded (data-integrity.md)
         try:
             store.note(root, rid, "one exception approved by the user was used")
@@ -735,6 +738,11 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
                      "enforced again." % rid)
     if blocked:
         return {"decision": "deny", "reason": _block_reason(root, blocked), "context": notes or None}
+    if split:
+        return {"decision": "deny", "context": notes or None, "reason": (
+            "[nsit] Not run: the exception the user approved for %s covers one action, and this command does that "
+            "action more than once. Run one per command: the exception lets the first through, and the others are "
+            "enforced again, so ask the user before repeating it." % ", ".join(split))}
     if held:
         return {"decision": "deny", "context": notes or None, "reason": (
             "[nsit] Not run yet: the exception the user approved for %s is kept for the retry, once the other "

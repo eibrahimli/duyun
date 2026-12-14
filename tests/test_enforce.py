@@ -567,6 +567,34 @@ class ReviewFindingsTest(EnforceCase):
     def session_file(self, sid: str = SESSION) -> Path:
         return self.mem / ".state" / ("session-%s.json" % sid)
 
+    def test_one_exception_covers_one_action_not_two_in_one_command(self) -> None:
+        (self.project / "a").mkdir()
+        (self.project / "b").mkdir()
+        self.rules(self.BLOCKING)
+        self.start()
+        self.pre("npm install")
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        both = self.attempt("cd a && npm install && cd ../b && npm install")
+        self.assertEqual(decision(both), "deny")
+        self.assertIn("one action", reason(both))
+        self.assertIn("R-b10c00", reason(both))
+        self.assertNotIn("used:", (self.mem / "history.md").read_text(encoding="utf-8")
+                         if (self.mem / "history.md").exists() else "")
+        first = self.attempt("cd a && npm install")
+        self.assertEqual(decision(first), "", "the exception is still there for one install")
+        self.assertEqual(decision(self.attempt("cd b && npm install")), "deny", "and only one")
+
+    def test_one_exception_on_a_remind_rule_covers_one_action(self) -> None:
+        self.rules(PNPM)
+        self.start()
+        self.attempt("npm install")  # pause: now shown
+        self.nsit("allow", "R-3f2a9c", session=SESSION)
+        out = self.attempt("npm install && cd b && npm install")
+        self.assertEqual(decision(out), "deny")
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "remind")
+        self.assertEqual(decision(self.attempt("npm install")), "")
+        self.assertEqual(self.loaded("R-3f2a9c").enforce, "remind", "the exception covered this one")
+
     def test_one_exception_lets_one_of_two_parallel_calls_through(self) -> None:
         self.rules(self.BLOCKING)
         self.start()

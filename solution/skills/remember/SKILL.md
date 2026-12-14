@@ -72,7 +72,7 @@ forbid_command: make deploy
 EOF
 ```
 
-When nsit blocks an action, tell the user the rule and why. Only if they explicitly approve an exception, run `nsit allow ID`: it lets one such action through, in this session only.
+When nsit blocks an action, tell the user the rule and why. Only if they explicitly approve an exception, run `nsit allow ID`: it lets one such action through, in this session only. Run that action alone, one per command: a command that does it twice is denied whole.
 
 If nsit refuses, its message says why: fix the input or ask the user. Tell the user in one line what was recorded (the ID and title). `nsit list` shows the active rules.
 

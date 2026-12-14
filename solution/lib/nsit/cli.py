@@ -610,7 +610,7 @@ def _cmd_allow(root: Path, args: Sequence[str]) -> int:
                      "nothing was changed.")
     enforce.allow(root, session, rule.id)
     _write("nsit: one exception approved for %s: the next action it would block or pause goes through, in this "
-           "session only. History records it when it is used." % rule.id)
+           "session only, when run alone (one per command). History records it when it is used." % rule.id)
     return 0
 
 
