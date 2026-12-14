@@ -6,8 +6,10 @@ The sweep runs at SessionStart, UserPromptSubmit, Stop and after each Bash call
 before the next tool call. The other events scan only when a memory file's bytes or a
 `.env` file's metadata changed since the last successful scan. Each run walks the project
 for .env files (as every secret check does), so a .env created mid-session, in any folder
-secrets reads, is caught at the next prompt or tool call; SessionStart always scans.
-Between runs, ``split`` stats only the .env files the last run found and any at the root.
+secrets reads, is caught at the next prompt, Stop, or Bash, Edit or Write call;
+SessionStart always scans. PreToolUse never walks: ``split`` stats only the .env files the
+last run found and any at the root, so a .env made outside Claude in a subfolder is missed
+by a tool call that comes before the next run.
 
 What Claude may see is decided by ``visible``, which fails closed: a rule is shown or
 enforced only if its file still has the hash of the last successful scan and the rule
