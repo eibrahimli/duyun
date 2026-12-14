@@ -537,6 +537,56 @@ class QuestionsTest(SweepCase):
         for o in [out] + later:
             self.assertNotIn(value, json.dumps(o))
 
+    def path_rule(self, value: str) -> dict:
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e9e9e9: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir(exist_ok=True)
+        return {"file_path": str(self.project / "server" / "app.py")}
+
+    def test_an_unlistable_project_hides_rules_until_a_scan_passes(self) -> None:
+        value = "hunter" + "9" * 10
+        read = self.path_rule(value)
+        self.start()  # no .env yet: the saved fingerprint is that of no files
+        (self.project / "server" / ".env").write_text("STAGING_PASS=%s\n" % value, encoding="utf-8")
+        real = os.scandir
+        top = os.path.realpath(str(self.project))
+
+        def unlistable(path=".", *a, **kw):
+            if os.path.realpath(os.fspath(path)) == top:
+                raise PermissionError("flaky")
+            return real(path, *a, **kw)
+        with mock.patch.object(os, "scandir", unlistable):
+            outs = [self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read),
+                    self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in"),
+                    self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)]
+        outs.append(self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="again"))
+        outs.append(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read))
+        self.assertIn("STAGING_PASS", outs[3].get("systemMessage", ""))
+        for o in outs:
+            self.assertNotIn(value, json.dumps(o))
+
+    def test_a_deleted_nested_env_hides_rules_until_the_next_scan(self) -> None:
+        value = "hunter" + "1" * 10
+        read = self.path_rule(value)
+        (self.project / "server" / ".env").write_text("OTHER_PASS=other-value-123\n", encoding="utf-8")
+        self.start()
+        (self.project / "server" / ".env").unlink()
+        self.assertNotIn(value, json.dumps(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
+        self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="next")
+        self.assertIn(value, context(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
+
+    def test_an_env_rewritten_with_the_same_size_and_mtime_is_noticed(self) -> None:
+        value = "hunter" + "2" * 10
+        read = self.path_rule(value)
+        env_file = self.project / "server" / ".env"
+        env_file.write_text("STAGING_PASS=%s\n" % ("z" * len(value)), encoding="utf-8")
+        self.start()
+        st = os.stat(str(env_file))
+        with open(str(env_file), "r+", encoding="utf-8") as f:  # same inode and size
+            f.write("STAGING_PASS=%s\n" % value)
+        os.utime(str(env_file), ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotIn(value, json.dumps(self.out("PreToolUse", "pre_tool_use_read.json", tool_input=read)))
+
     def test_session_rules_stay_separate_while_held(self) -> None:
         a, b = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
         (self.mem / "temporary.md").write_text(

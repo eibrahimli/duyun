@@ -72,7 +72,7 @@ def split(root: Path, rules: Sequence[Any], state: Optional[Dict[str, Any]] = No
     secret = withheld(root, state)
     current = _hashes(root, store.ACTIVE) if hashes is None else hashes
     ok = {name for name in store.ACTIVE if name in checked and checked[name] == current.get(name)}
-    if ok and rec.get("env_hash") != _env_hash(root, _env_paths(root)):
+    if ok and (rec.get("env_hash") is None or rec.get("env_hash") != _env_hash(root)):
         ok = set()  # a .env file is new or changed since the last scan: any rule may now hold one of its values
     shown, held = [], []
     for r in rules:
@@ -133,35 +133,22 @@ def _hashes(root: Path, names: Sequence[str]) -> Dict[str, str]:
     return {n: store._hash(data) for n, data in (_read(root, names) or {}).items()}
 
 
-def _env_paths(root: Path) -> List[str]:
-    """Every .env file secrets reads, relative to root."""
+def _env_hash(root: Path) -> Optional[str]:
+    """A fingerprint of every .env file secrets reads, from names and metadata only (never
+    values): path, size, mtime, ctime and inode. None if the project can't be listed, so
+    callers fail closed: an empty fingerprint would match a project with no .env yet."""
     from . import secrets
     try:
-        return sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
+        paths = sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
     except OSError:
-        return []
-
-
-def _env_hash(root: Path, paths: Sequence[str]) -> str:
-    """A fingerprint of the .env files, from metadata only (never values): the known
-    paths and any .env file at the root, by size, mtime and inode."""
-    from . import secrets
-    names = set(paths)
-    try:
-        with os.scandir(str(root)) as entries:
-            for e in entries:
-                if ((e.name == ".env" or e.name.startswith(".env.")) and not e.name.endswith(secrets.ENV_SKIP_SUFFIXES)
-                        and not e.is_symlink()):
-                    names.add(e.name)
-    except OSError:
-        pass
+        return None
     meta = []
-    for rel in sorted(names):
+    for rel in paths:
         try:
             st = os.lstat(os.path.join(str(root), rel))
-            meta.append((rel, st.st_size, st.st_mtime_ns, st.st_ino))
+            meta.append((rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
         except OSError:
-            meta.append((rel, None, None, None))
+            meta.append((rel, None, None, None, None))
     return "sha256:" + hashlib.sha256(repr(meta).encode("utf-8", "surrogateescape")).hexdigest()
 
 
@@ -254,7 +241,10 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return None
     hashes = {n: store._hash(data) for n, data in raw.items()}
     rec = _record(env.read_state(root))
-    env_hash = _env_hash(root, _env_paths(root))
+    env_hash = _env_hash(root)
+    if env_hash is None:  # the project can't be listed for .env files: the check can't run
+        sid = payload.get("session_id")
+        return _failed(root, sid if isinstance(sid, str) and env._SESSION_ID.match(sid) else None, hashes)
     if not start and rec.get("checked_hash_by_path") == hashes and rec.get("env_hash") == env_hash:
         return None  # nothing changed: neither the memory files nor the .env files
     try:
