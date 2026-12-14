@@ -487,7 +487,18 @@ def on_prompt(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
     items = _update(root, session, change)
     if pending and items is not None:
         _clear_stopped(root, stopped)
+        items = items + _stale_resume(root, session)
     return {"context": "\n\n".join(items)} if items else None
+
+
+def _stale_resume(root: Path, session: str) -> List[str]:
+    """Stale-reference notices SessionStart gave on resume, repeated once (V4, T10)."""
+    try:
+        from . import stale
+        text = stale.resume_notice(root, session)
+    except Exception:  # a failed check never costs the rules already found
+        return []
+    return [text] if text else []
 
 
 # ---------------------------------------------------------------- tools
