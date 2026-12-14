@@ -656,11 +656,13 @@ def _adopt_rule(root: Path, rule_id: str, forbid: store.Scope, requires: Tuple[s
         raise Refuse("nsit: `requires` needs the commands it must come before, and %s has no `commands` scope. "
                      "Ask the user before `nsit replace %s`. Nothing was changed." % (rule.id, rule.id))
     _check_secrets(list(forbid.paths + forbid.commands + requires), root)
+    values = {}  # type: Dict[str, object]
     if forbid.paths or forbid.commands:
-        store.set_field(root, rule.id, "forbid", store.Scope(False, _merged(rule.forbid.paths, forbid.paths),
-                                                            _merged(rule.forbid.commands, forbid.commands)))
+        values["forbid"] = store.Scope(False, _merged(rule.forbid.paths, forbid.paths),
+                                       _merged(rule.forbid.commands, forbid.commands))
     if requires:
-        store.set_field(root, rule.id, "requires", _merged(rule.requires, requires))
+        values["requires"] = _merged(rule.requires, requires)
+    store.set_fields(root, rule.id, values)  # one write: both are saved, or neither
     _write("nsit: %s now has a breaking action nsit can check. If it was just broken, run `nsit breach %s`." %
            (rule.id, rule.id))
     return 0
