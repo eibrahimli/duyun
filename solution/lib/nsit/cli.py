@@ -277,6 +277,11 @@ def _build(fields: Dict[str, Union[str, List[str]]], root: Path) -> store.Rule:
         raise Refuse("nsit: `requires` needs the commands it must come before, as `command:` lines; "
                      "nothing was saved.")
     refs = _patterns(fields, "ref", "path")
+    raw_until = fields.get("until")
+    if isinstance(raw_until, str) and re.match(r"\s*(exists|missing)\s", raw_until, re.I) \
+            and re.search(r"[\x00-\x1f\x7f]|\s\s", raw_until.strip()[7:].strip()):
+        raise Refuse("nsit: `until: exists/missing` can't hold a path with repeated spaces or control characters: "
+                     "nsit would store a different path. Nothing was saved.")
     until = _until(_text(fields, "until", LIMITS["until"]), root)
     enforce = _text(fields, "enforce", 20).lower()
     if enforce and enforce != "advisory":
@@ -423,8 +428,8 @@ def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int
     distinct = _distinct(root, opts.get("distinct", []), memory)
     hidden = _hidden(memory)
     _screen(root, rule, memory, distinct + hidden, dup_ignore=hidden)
-    _hold_session(root, rule)
     stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule, hidden))
+    _hold_session(root, stored)
     name = store.TEMPORARY if stored.kind == "temporary" else store.PERMANENT
     _write("nsit: saved %s in %s/%s." % (stored.id, store.MEMORY_REL, name))
     _observe(root, stored)
@@ -440,11 +445,15 @@ def _hidden(memory: store.Memory) -> Tuple[str, ...]:
 
 
 def _hold_session(root: Path, rule: store.Rule) -> None:
-    """Make sure this session's file exists before a `session` rule is saved: a rule
-    whose session file is gone counts as ended (T08)."""
+    """Make sure the session file of a new `session` rule exists: a rule whose session
+    file is gone counts as ended (T08). SessionStart creates it; this covers a session
+    whose SessionStart couldn't. Runs after the save, so a refused save changes nothing."""
     parsed = expiry.parse_until(rule.until) if rule.until else None
     if parsed and parsed[0] == "session" and parsed[1]:
-        env.update_state(root, lambda state: None, session=parsed[1])
+        try:
+            env.update_state(root, lambda state: None, session=parsed[1])
+        except (env.Unsafe, ValueError, OSError, RuntimeError):
+            pass
 
 
 def _observe(root: Path, rule: store.Rule) -> None:
@@ -485,9 +494,9 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         distinct = tuple(dict.fromkeys(old.distinct + linked + _distinct(root, opts.get("distinct", []), memory)))
         hidden = _hidden(memory)
         _screen(root, rule, memory, (old.id,) + distinct + hidden, dup_ignore=(old.id,) + hidden)
-        _hold_session(root, rule)
         stored = store.replace(root, old.id, rule._replace(distinct=distinct),
                                check=_recheck(rule, (old.id,) + hidden))
+        _hold_session(root, stored)
         _observe(root, stored)
         expiry.forget(root, old.id)
         _write("nsit: replaced %s with %s; the old rule is in %s/%s." % (old.id, stored.id, store.MEMORY_REL,
