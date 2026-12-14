@@ -483,5 +483,62 @@ class ReviewFindingsTest(SecretCase):
             self.assertNotEqual(verdict.status, "failed", text[:20])
 
 
+class PasswordOptionTest(SecretCase):
+    """T12: a pasted connection command kept its password: `mysql -pPW`, `sshpass -p PW`,
+    `redis-cli -a PW` and `curl -u user:PW` passed every detector."""
+
+    def test_passwords_given_as_options(self) -> None:
+        pw = "hun" + "ter2zz"
+        for text in ("mysql -u root -p%s shop" % pw,
+                     "connect with mysql -h db -u root -p'%s' shop" % pw,
+                     "mysqldump -uroot -p%s shop > dump.sql" % pw,
+                     "mariadb --user=root --password=%s" % pw,
+                     "sshpass -p '%s' ssh deploy@10.0.0.5" % pw,
+                     "sshpass -p%s scp a b:" % pw,
+                     "redis-cli -h cache -a %s ping" % pw,
+                     "redis-cli --pass %s" % pw,
+                     "curl -u admin:%s https://api.internal/health" % pw,
+                     "curl --user admin:%s https://x" % pw,
+                     "curl --user=admin:%s https://x" % pw,
+                     "wget --password=%s https://x/file" % pw,
+                     "wget --http-password %s https://x" % pw,
+                     "mongosh -u app -p %s shop" % pw,
+                     "docker login -u me -p %s registry.example" % pw,
+                     "some-tool --password %s" % pw,
+                     "some-tool --pass=%s" % pw,
+                     "some-tool --passwd %s" % pw):
+            with self.subTest(text=text):
+                self.assertSecret(text, pw, "password option")
+
+    def test_long_lines_stay_fast(self) -> None:
+        for text in ("curl -x " * 20000, "mysql -h db " * 20000, "sshpass -e " * 20000):
+            start = time.monotonic()
+            secrets.check([text], self.project)
+            self.assertLess(time.monotonic() - start, 2.0, text[:12])
+
+    def test_options_that_hold_no_password(self) -> None:
+        for text in ("mysql -u root -p shop",                 # -p alone: mysql asks for it
+                     "mysql -u root -P 3306 -h db shop",       # -P is the port
+                     "mysql -u root -p$MYSQL_PWD shop",
+                     "mysql -u root -p\"${DB_PASSWORD}\" shop",
+                     "ssh -p 22 deploy@host",                  # -p is the port for ssh
+                     "scp -P 2222 a b:",
+                     "sshpass -f ~/.pw ssh host",
+                     "sshpass -e ssh host",
+                     "redis-cli -a $REDIS_PASSWORD ping",
+                     "redis-cli -h cache ping",
+                     "curl -u admin https://x",                 # curl asks for it
+                     "curl -u \"$USER:$PASS\" https://x",
+                     "curl -u admin:<password> https://x",
+                     "docker run -u 1000:1000 image",           # uid:gid, and not curl
+                     "mkdir -p src/app",
+                     "pnpm --filter web --pass-through test",
+                     "use --password to give the password",     # prose about the option
+                     "wget --password=$(cat ~/.pw) https://x",
+                     "docker login -u me --password-stdin registry.example"):
+            with self.subTest(text=text):
+                self.assertClean(text)
+
+
 if __name__ == "__main__":
     unittest.main()
