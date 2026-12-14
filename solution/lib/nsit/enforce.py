@@ -106,6 +106,16 @@ def clear_token(text: str) -> Optional[Tuple[str, str]]:
     return ("command", token) if shutil.which(program) else None
 
 
+def _forbid_globs(hit: Tuple[str, str]) -> List[str]:
+    """The globs a clear prohibition forbids. "Never run `npm publish`" also means the
+    command with arguments (`npm publish --dry-run`), so a command written without glob
+    characters gets `<command> *` too; a glob is kept as written."""
+    kind, token = hit
+    if kind == "command" and not any(c in token for c in "*?[]"):
+        return [token, token + " *"]
+    return [token]
+
+
 def _scan(root: Path) -> Dict[str, Dict[str, Any]]:
     """Derived records by key: clear lines of readable instruction files (code blocks and
     frontmatter skipped), then memory rules written without forbid. A record whose globs
@@ -120,7 +130,7 @@ def _scan(root: Path) -> Dict[str, Dict[str, Any]]:
         if key in found:
             continue
         rec = {"rule_id": "R-w" + key[:8], "source": "%s #%s" % (entry.source, entry.digest),
-               ("command_globs" if hit[0] == "command" else "path_globs"): [hit[1]]}  # type: Dict[str, Any]
+               ("command_globs" if hit[0] == "command" else "path_globs"): _forbid_globs(hit)}  # type: Dict[str, Any]
         if not entry.scope.is_global and entry.scope.paths:
             rec["scope_globs"] = list(entry.scope.paths)
         found[key] = rec
@@ -132,7 +142,7 @@ def _scan(root: Path) -> Dict[str, Dict[str, Any]]:
         hit = clear_token(similar.rule_text(rule.title))
         if hit is not None:
             found[_hash("rule", rule.id.lower(), rule.title)] = {
-                "rule_id": rule.id, ("command_globs" if hit[0] == "command" else "path_globs"): [hit[1]]}
+                "rule_id": rule.id, ("command_globs" if hit[0] == "command" else "path_globs"): _forbid_globs(hit)}
         if len(found) >= MAX_WRITTEN:
             break
     return _without_secrets(root, found)

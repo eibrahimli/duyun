@@ -374,8 +374,18 @@ class WrittenTest(EnforceCase):
                        "* must not use `make deploy`")
         found = {(r.source.split(" #")[0], r.forbid.commands, r.forbid.paths)
                  for r in enforce.derive_written(self.project)}
-        self.assertEqual(found, {("CLAUDE.md:3", ("npm install",), ()), ("CLAUDE.md:4", (), ("dist/**",)),
-                                 ("CLAUDE.md:5", ("make deploy",), ())})
+        self.assertEqual(found, {("CLAUDE.md:3", ("npm install", "npm install *"), ()),
+                                 ("CLAUDE.md:4", (), ("dist/**",)),
+                                 ("CLAUDE.md:5", ("make deploy", "make deploy *"), ())})
+
+    def test_a_written_command_covers_its_arguments(self) -> None:
+        # T12 end to end: "Never run `npm publish`." let `npm publish --dry-run` through
+        self.claude_md("# Project", "", "- Never run `npm publish`.", "- Never run `npm test *`.")
+        self.start()
+        self.assertEqual(decision(self.pre("npm publish --dry-run")), "deny")
+        self.assertEqual(decision(self.pre("npm publisher")), "")
+        found = {r.source.split(" #")[0]: r.forbid.commands for r in enforce.derive_written(self.project)}
+        self.assertEqual(found["CLAUDE.md:4"], ("npm test *",), "a glob is kept as written")
 
     def test_a_memory_rule_without_forbid_is_derived(self) -> None:
         self.rules(block("R-a0a0a0", "Never run `npm install`", why="lockfile", scope="commands `npm *`"))
