@@ -4,9 +4,10 @@ there, and never rewrite them (D6).
 The sweep runs at SessionStart, UserPromptSubmit, Stop and after each Bash call
 (succeeded or failed), so a secret that a `git merge` or `git pull` brings in is caught
 before the next tool call. The other events scan only when a memory file's bytes or a
-`.env` file's metadata changed since the last successful scan. SessionStart walks the
-project for .env files and always scans; later events stat only the .env files it found
-and any at the root, so a new .env in a subfolder waits for the next session.
+`.env` file's metadata changed since the last successful scan. Each run walks the project
+for .env files (as every secret check does), so a .env created mid-session, in any folder
+secrets reads, is caught at the next prompt or tool call; SessionStart always scans.
+Between runs, ``split`` stats only the .env files the last run found and any at the root.
 
 What Claude may see is decided by ``visible``, which fails closed: a rule is shown or
 enforced only if its file still has the hash of the last successful scan and the rule
@@ -134,7 +135,7 @@ def _hashes(root: Path, names: Sequence[str]) -> Dict[str, str]:
 
 
 def _env_paths(root: Path) -> List[str]:
-    """Every .env file secrets reads, relative to root (the full walk: SessionStart only)."""
+    """Every .env file secrets reads, relative to root."""
     from . import secrets
     try:
         return sorted(os.path.relpath(p, str(root)) for p in secrets._env_files(root))
@@ -254,8 +255,7 @@ def _run(payload: Dict[str, Any], root: Path, start: bool) -> Optional[Dict[str,
         return None
     hashes = {n: store._hash(data) for n, data in raw.items()}
     rec = _record(env.read_state(root))
-    known = rec.get("env_paths")
-    paths = _env_paths(root) if start or not isinstance(known, list) else [p for p in known if isinstance(p, str)]
+    paths = _env_paths(root)
     env_hash = _env_hash(root, paths)
     if not start and rec.get("checked_hash_by_path") == hashes and rec.get("env_hash") == env_hash:
         return None  # nothing changed: neither the memory files nor the .env files

@@ -163,13 +163,38 @@ class ReportTest(SweepCase):
         self.assertIn("STAGING_PASS", out["systemMessage"])
         self.assertNotIn(value, json.dumps(out))
 
-    def test_a_new_nested_env_file_waits_for_the_next_session(self) -> None:
+    def test_a_new_nested_env_file_is_caught_within_the_session(self) -> None:
         value = "hunter" + "5" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        (self.project / "server" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
+        prompt = self.out("UserPromptSubmit", "user_prompt_submit.json", prompt="log in")
+        self.assertIn("API_PASS", prompt["systemMessage"])
+        self.assertIn("R-e5e5e5", context(prompt))
+        self.assertNotIn(value, json.dumps(prompt))
+        read = self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / "server" / "app.py")})
+        self.assertNotIn(value, json.dumps(read))
+        self.assertEqual(self.stop(), {})  # reported once
+
+    def test_a_path_rule_is_shown_before_its_value_reaches_a_nested_env(self) -> None:
+        value = "hunter" + "7" * 10
+        with open(str(self.permanent), "a", encoding="utf-8") as f:
+            f.write("\n## R-e5e5e5: Staging login\n- why: uses %s\n- scope: paths `server/**`\n" % value)
+        (self.project / "server").mkdir()
+        self.start()
+        read = self.out("PreToolUse", "pre_tool_use_read.json",
+                        tool_input={"file_path": str(self.project / "server" / "app.py")})
+        self.assertIn(value, context(read))  # the control: not a secret yet
+
+    def test_a_nested_env_file_made_by_a_tool_is_caught_after_it(self) -> None:
+        value = "hunter" + "6" * 10
         self.env_rule(value)
-        (self.project / "api").mkdir()
-        (self.project / "api" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
-        self.assertEqual(self.stop(), {})  # only the root is listed between sessions
-        out = self.start()
+        (self.project / "server").mkdir()
+        (self.project / "server" / ".env").write_text("API_PASS=%s\n" % value, encoding="utf-8")
+        out = self.out("PostToolUse", "post_tool_use_bash.json", tool_input={"command": "touch server/.env"})
         self.assertIn("API_PASS", out["systemMessage"])
         self.assertNotIn(value, json.dumps(out))
 
