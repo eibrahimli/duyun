@@ -558,6 +558,168 @@ class GateTest(EnforceCase):
             self.assertEqual(decision(self.pre("echo x >> .claude/project-memory/permanent.md")), "")
 
 
+class ReviewFindingsTest(EnforceCase):
+    """Regression tests for the T09 review findings."""
+
+    BLOCKING = block("R-b10c00", "Use pnpm, not npm", why="lockfile", scope="commands `npm *`",
+                     forbid="commands `npm install`", enforce="block")
+
+    def session_file(self, sid: str = SESSION) -> Path:
+        return self.mem / ".state" / ("session-%s.json" % sid)
+
+    def test_one_exception_lets_one_of_two_parallel_calls_through(self) -> None:
+        self.rules(self.BLOCKING)
+        self.start()
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        stale = env.read_state(self.project, SESSION)
+        real = env.read_state
+
+        def read(root, session=None):  # both calls read the state before either one wrote
+            return json.loads(json.dumps(stale)) if session == SESSION else real(root, session)
+        with mock.patch.object(env, "read_state", read):
+            first, second = self.pre("npm install"), self.pre("npm install")
+        self.assertEqual(sorted([decision(first), decision(second)]), ["", "deny"])
+
+    def test_no_exception_when_it_cannot_be_used_up(self) -> None:
+        self.rules(self.BLOCKING)
+        self.start()
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        with mock.patch.object(env, "update_state", side_effect=env.Unsafe("x", "a symlink")):
+            self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_an_exception_is_kept_when_another_rule_pauses_the_call(self) -> None:
+        self.rules(self.BLOCKING + "\n" + block("R-de9105", "Deploy through CI", scope="commands `make *`",
+                                                 forbid="commands `make deploy`"))
+        self.start()
+        self.nsit("allow", "R-b10c00", session=SESSION)
+        out = self.pre("npm install && make deploy")
+        self.assertEqual(decision(out), "deny")
+        self.assertIn("Paused", reason(out))
+        self.assertFalse((self.mem / "history.md").exists())
+        self.assertEqual(decision(self.attempt("npm install && make deploy")), "")
+        self.assertIn("Exception for R-b10c00", (self.mem / "history.md").read_text(encoding="utf-8"))
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def written_blocked(self) -> str:
+        self.claude_md("- " + NEVER_NPM)
+        self.start()
+        rid = enforce.derive_written(self.project)[0].id
+        self.assertEqual(self.nsit("breach", rid)[0], 0)
+        return rid
+
+    def test_flags_survive_a_failed_secret_check_at_rescan(self) -> None:
+        self.written_blocked()
+        with mock.patch.object(secrets, "check", return_value=secrets.Verdict(secrets.FAILED, ["x"])):
+            self.start()
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_flags_survive_a_rescan_that_lists_no_files(self) -> None:
+        rid = self.written_blocked()
+        with mock.patch.object(similar, "instruction_files", return_value=[]):
+            self.start()
+        self.assertEqual(decision(self.pre("npm install")), "")  # not found: not enforced meanwhile
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "deny")
+        self.nsit("end", rid, "--reason", "x")
+        with mock.patch.object(similar, "instruction_files", return_value=[]):
+            self.start()
+        self.start()
+        self.assertEqual(decision(self.pre("npm install")), "", "ended stays ended")
+
+    def test_numbered_redirects_and_folder_removal_are_denied(self) -> None:
+        self.rules(PNPM)
+        for command in ("echo x 1> .claude/project-memory/permanent.md",
+                        "make 2> .claude/project-memory/permanent.md",
+                        "make 2>> .claude/project-memory/history.md",
+                        "make >& .claude/project-memory/permanent.md",
+                        "rm -rf .claude", "mv .claude /tmp/x", "rm -r .",
+                        "ln -sf /tmp/x .claude/project-memory/permanent.md",
+                        "perl -pi -e s/a/b/ .claude/project-memory/permanent.md"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "deny")
+        for command in ("make 2>&1", "echo x > out.txt", "rm -rf build", "cp .claude/settings.json /tmp/x"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "")
+
+    def temporary_blocking(self) -> None:
+        self.rules(temporary=block("R-b10c00", "Use pnpm, not npm", why="lockfile", scope="commands `npm *`",
+                                   forbid="commands `npm install`", enforce="block",
+                                   until="merged `feature` -> `main`"))
+        self.start()
+
+    def test_an_unclear_recheck_reminds_instead_of_blocking(self) -> None:
+        from nsit import expiry
+        self.temporary_blocking()
+        with mock.patch.object(expiry, "evaluate", return_value=expiry.Outcome(expiry.UNCLEAR, None)):
+            out = self.pre("npm install")
+        self.assertEqual(decision(out), "")
+        self.assertIn("not blocked", context(out))
+        with mock.patch.object(expiry, "evaluate", return_value=expiry.Outcome(expiry.ACTIVE, None)):
+            self.assertEqual(decision(self.pre("npm install")), "deny")
+
+    def test_an_expired_rule_that_cannot_be_ended_is_not_blocked(self) -> None:
+        from nsit import expiry
+        self.temporary_blocking()
+        with mock.patch.object(expiry, "evaluate", return_value=expiry.Outcome(expiry.EXPIRED, "merged")), \
+                mock.patch.object(expiry, "_end", return_value=False):
+            self.assertEqual(decision(self.pre("npm install")), "")
+
+    def test_ask_through_wrappers(self) -> None:
+        for command in ("timeout 5 nsit end R-1 --reason y", "nice nsit allow R-1", "nice -n 5 nsit allow R-1",
+                        "echo R-1 | xargs nsit allow", "xargs -n 1 nsit allow < ids", "nohup nsit end R-1 --reason y",
+                        "env NSIT_X=1 nsit allow R-1", "stdbuf -oL nsit end R-1 --reason y"):
+            with self.subTest(command=command):
+                self.assertEqual(decision(self.pre(command)), "ask")
+
+    def test_a_git_failure_does_not_unlink_adopted_rules(self) -> None:
+        self.init_repo()
+        self.claude_md("# Project", "", AdoptTest.LINE)
+        self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
+        with mock.patch.object(similar, "instruction_files", return_value=[]), \
+                mock.patch.object(similar, "is_private", return_value=True):
+            out = self.start()
+        self.assertNotIn("nsit adopt", out.get("systemMessage", ""))
+        self.assertEqual(decision(self.pre("make deploy")), "deny")  # still pauses
+
+    def test_a_removed_source_line_unlinks_with_a_notice(self) -> None:
+        self.claude_md("# Project", "", AdoptTest.LINE)
+        self.assertEqual(self.nsit("adopt", "CLAUDE.md:3", stdin="forbid_command: make deploy\n")[0], 0)
+        self.claude_md("# Project")
+        self.assertIn("nsit adopt", self.start().get("systemMessage", ""))
+        self.assertEqual(decision(self.pre("make deploy")), "")
+
+    def test_git_ignored_instruction_files_are_never_scanned_or_adopted(self) -> None:
+        self.init_repo()
+        (self.project / ".gitignore").write_text("private/\n", encoding="utf-8")
+        self.claude_md("- " + NEVER_NPM, rel="private/CLAUDE.md")
+        self.start()
+        self.assertEqual(enforce.derive_written(self.project), [])
+        code, text = self.nsit("adopt", "private/CLAUDE.md:1", stdin="forbid_command: npm install\n")
+        self.assertEqual(code, 1)
+        self.assertIn("private", text)
+
+    def test_adopt_saves_forbid_and_requires_in_one_write(self) -> None:
+        self.rules(block("R-c0ffee", "Lint before commit", scope="commands `git commit *`"))
+        calls = []
+        real = store._write
+
+        def count(root, planner):
+            calls.append(1)
+            return real(root, planner)
+        with mock.patch.object(store, "_write", count):
+            code, text = self.nsit("adopt", "R-c0ffee", stdin="forbid_command: git commit --no-verify *\n"
+                                                              "requires: make lint\n")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(calls), 1)
+        rule = self.loaded("R-c0ffee")
+        self.assertEqual((rule.forbid.commands, rule.requires), (("git commit --no-verify *",), ("make lint",)))
+
+    def test_secret_gate_fails_closed_when_the_path_check_fails(self) -> None:
+        with mock.patch.object(enforce, "_is_instruction_path", side_effect=RuntimeError("boom")):
+            self.assertEqual(decision(self.edit("CLAUDE.md", "Use pnpm.")), "deny")
+
+
 class StateTest(EnforceCase):
     def test_state_holds_no_free_text(self) -> None:
         self.claude_md("- " + NEVER_NPM)
