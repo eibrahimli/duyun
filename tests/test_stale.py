@@ -67,6 +67,17 @@ class FindRefsTest(StaleCase):
         self.assertEqual([(r.source, r.kind, r.name, r.commit) for r in refs],
                          [("R-aaaaaa", "path", "src/date.ts", "1a2b3c4")])
 
+    def test_prose_and_rule_words_are_not_references(self) -> None:
+        self.write("node_modules/.bin/tsc")
+        self.write("package.json", json.dumps({"scripts": {"format": "x"}}))
+        self.write("CLAUDE.md", "- We use pnpm for everything.\n- Use yarn and not npm.\n"
+                                "```sh\n# make sure it builds\n```\n")
+        self.write("Makefile", "build:\n\ttrue\n")
+        self.write(".claude/project-memory/permanent.md",
+                   "## R-bbbbbb: Never leave `console.log` in code\n- why: prefer `logger.debug`\n"
+                   "- scope: global\n- enforce: remind\n")
+        self.assertEqual(self.findings(), [])
+
     def test_private_files_are_never_read(self) -> None:
         self.write("CLAUDE.local.md", "- See `src/secret-plan.ts`.\n")
         self.write("sub/claude.local.md", "- See `src/other.ts`.\n")
@@ -160,6 +171,40 @@ class StatusTest(StaleCase):
         self.assertEqual(found["src/date.ts"].suggestion, "src/day.ts")
 
 
+class NestedTest(StaleCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_repo()
+        self.write("web/src/util.ts")
+        self.write("web/CLAUDE.md", "- Helpers live in `src/util.ts`.\n")
+        self.commit_all()
+
+    def test_path_relative_to_a_nested_claude_md(self) -> None:
+        self.git("mv", "web/src/util.ts", "web/src/helpers.ts")
+        f = self.by_name()["src/util.ts"]
+        self.assertEqual((f.status, f.suggestion, f.note), ("renamed", "web/src/helpers.ts", "staged"))
+        self.commit_all("move")
+        f = self.by_name()["src/util.ts"]
+        self.assertEqual((f.status, f.suggestion), ("renamed", "web/src/helpers.ts"))
+
+    def test_project_in_a_subfolder_of_the_repo(self) -> None:
+        sub = self.project / "web"
+        self.git("mv", "web/src/util.ts", "web/src/helpers.ts")
+        self.commit_all("move")
+        f = {x.ref.name: x for x in stale.check_refs(sub, stale.find_refs(sub, store.load(sub)))}["src/util.ts"]
+        self.assertEqual((f.status, f.suggestion), ("renamed", "src/helpers.ts"))
+
+    def test_worktree_rename_keeps_status_in_step(self) -> None:
+        self.write("web/src/a.ts")
+        self.write("web/CLAUDE.md", "- See `src/a.ts` and `src/util.ts`.\n")
+        self.commit_all("a")
+        os.rename(str(self.project / "web/src/a.ts"), str(self.project / "web/src/b.ts"))
+        self.git("add", "-N", "web/src/b.ts")
+        os.unlink(str(self.project / "web/src/util.ts"))
+        found = self.by_name()
+        self.assertEqual((found["src/util.ts"].status, found["src/util.ts"].note), ("deleted", "uncommitted"))
+
+
 class CacheTest(StaleCase):
     def setUp(self) -> None:
         super().setUp()
@@ -225,6 +270,29 @@ class NoticeTest(StaleCase):
         self.assertIn("references `src/a.ts`", out["context"])
         again = deliver.on_prompt(prompt, self.project)
         self.assertNotIn("src/a.ts", (again or {}).get("context", ""))
+
+    def test_resume_prompt_stays_within_the_limit(self) -> None:
+        refs = "".join("- See `gone/f%d.ts`.\n" % i for i in range(40))
+        rules = "".join("## R-%06x: Global rule number %d with a longer title to fill space\n- why: %s\n"
+                        "- scope: global\n- enforce: remind\n\n" % (i, i, "w" * 60) for i in range(30))
+        rules += "".join("## R-%06x: Keyword rule number %d about pnpm with a longer title\n- why: %s\n"
+                         "- scope: keywords pnpm\n- enforce: remind\n\n" % (100 + i, i, "k" * 60)
+                         for i in range(15))
+        self.write(".claude/project-memory/permanent.md", rules)
+        for i in range(40):
+            self.write("gone/f%d.ts" % i)
+        self.write("CLAUDE.md", refs)
+        self.commit_all("refs")
+        self.git("rm", "-q", "-r", "gone")
+        self.commit_all("drop")
+        resume = self.payload("session_start_resume.json")
+        deliver.on_session_start(resume, self.project)
+        stale.on_session_start(resume, self.project)
+        prompt = self.payload("user_prompt_submit.json")
+        prompt["session_id"] = resume["session_id"]
+        out = deliver.on_prompt(prompt, self.project)
+        self.assertLessEqual(len(out["context"]), 3700)
+        self.assertIn("Global project rules", out["context"])
 
     def test_through_dispatch(self) -> None:
         start = self.payload("session_start_startup.json")

@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections import namedtuple
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,7 +43,8 @@ SESSION_KEY = "stale"
 MAX_REFS = 500
 MAX_STARTS = 10          # git log calls for one check, one per distinct starting commit
 MAX_LOG = 5000
-BUDGET = 1500            # characters of context
+GIT_BUDGET = 2.0         # seconds of git log per check; refs left over get candidates only
+BUDGET = 1000            # characters of context (deliver uses 6000 of SessionStart's 8000)
 _GLOB = set("*?[]{}")
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|www\.|mailto:")
 _PATHISH = re.compile(r"[^\s`'\"<>|;&()$]+\Z")
@@ -84,7 +86,7 @@ def _commands(text: str, code: bool) -> Iterator[Tuple[str, str, bool]]:
     """(kind, name, npm_run) for the scripts and (in code) Make targets in text."""
     for m in _SCRIPT.finditer(text):
         pm, run, name = m.group(1), m.group(2), m.group(3)
-        if name.startswith("-") or (run is None and (pm in ("npm", "bun") or name in PM_COMMANDS)):
+        if name.startswith("-") or (run is None and (not code or pm in ("npm", "bun") or name in PM_COMMANDS)):
             continue
         if _is_path(name):
             continue
@@ -98,7 +100,8 @@ def _commands(text: str, code: bool) -> Iterator[Tuple[str, str, bool]]:
 
 def _line_refs(text: str, in_fence: bool) -> Iterator[Tuple[str, str, bool]]:
     if in_fence:
-        yield from _commands(text, True)
+        if not text.lstrip().startswith("#"):  # a shell comment, often prose
+            yield from _commands(text, True)
         return
     spans = [m.group(1).strip() for m in _TICKS.finditer(text)]
     for span in spans:
@@ -156,7 +159,8 @@ def find_refs(root: Path, memory: Any) -> List[Ref]:
                 add(rule.id, "path", _norm(ref), False, commit)
         for text in (rule.title or "", rule.why or "") + tuple(rule.requires):
             for kind, name, npm_run in _line_refs(text, False):
-                add(rule.id, kind, name, npm_run, commit)
+                if kind != "path":  # backticked words in prose are often code, not files; refs name the files
+                    add(rule.id, kind, name, npm_run, commit)
     for rel in similar.instruction_files(root):
         fence = None  # type: Optional[str]
         for n, line in enumerate(similar._read_lines(root, rel) or [], 1):
@@ -303,11 +307,13 @@ def _status(root: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
         if len(entry) < 4:
             continue
         x, y, path = entry[0], entry[1], entry[3:]
-        if x in "RC":
+        if x in "RC" or y in "RC":
             old = items[i] if i < len(items) else ""
             i += 1
             if x == "R":
                 renamed[old] = path
+            elif y == "R":
+                deleted[old] = "uncommitted"
         elif x == "D":
             deleted[path] = "staged"
         elif y == "D":
@@ -402,27 +408,34 @@ def _git_paths(root: Path, refs: Sequence[Ref]) -> List[Optional[Tuple[str, Opti
     def local(path: Optional[str]) -> Optional[str]:
         return path[len(prefix):] if path and prefix and path.startswith(prefix) else path
 
+    deadline = time.monotonic() + GIT_BUDGET
     for i, ref in enumerate(refs):
-        full = prefix + ref.name
-        if full in renamed:
-            out.append(("renamed", local(renamed[full]), None, "staged"))
-            continue
-        if full in deleted:
-            out.append(("deleted", None, None, deleted[full]))
-            continue
+        folder = _source_dir(ref.source)
+        forms = [prefix + ref.name] + ([prefix + folder + "/" + ref.name] if folder else [])
         start = starts.get(i)
-        if start and start not in logs and len(logs) < MAX_STARTS:
+        if start and start not in logs and len(logs) < MAX_STARTS and time.monotonic() < deadline:
             logs[start] = _log(root, start)
-        hit = _follow(full, logs.get(start) or []) if start else None
-        if hit and (hit[0] == "deleted" or os.path.lexists(str(root / (local(hit[1]) or "")))):
-            out.append((hit[0], local(hit[1]), hit[2], None))
-            continue
-        same = [local(f) for f in _same_name(root, full, files)]
-        if same:
-            out.append(("missing", ", ".join(f for f in same if f), None, None))
-        else:
-            out.append(("missing", None, None, None) if _SOURCE_LINE.match(ref.source) is None else None)
+        out.append(_path_result(root, ref, forms, renamed, deleted, logs.get(start) if start else None,
+                                local, files))
     return out
+
+
+def _path_result(root: Path, ref: Ref, forms: Sequence[str], renamed: Dict[str, str], deleted: Dict[str, str],
+                 log: Any, local: Any, files: List[str]) -> Optional[Tuple[str, Optional[str], Optional[str],
+                                                                       Optional[str]]]:
+    for full in forms:
+        if full in renamed:
+            return "renamed", local(renamed[full]), None, "staged"
+        if full in deleted:
+            return "deleted", None, None, deleted[full]
+    for full in forms if log else ():
+        hit = _follow(full, log)
+        if hit and (hit[0] == "deleted" or os.path.lexists(str(root / (local(hit[1]) or "")))):
+            return hit[0], local(hit[1]), hit[2], None
+    same = _same_name(root, ref.name, files)  # ls-files names are already project-relative
+    if same:
+        return "missing", ", ".join(same), None, None
+    return ("missing", None, None, None) if _SOURCE_LINE.match(ref.source) is None else None
 
 
 def _load_cache(root: Path, key: str, n: int) -> Optional[List[Any]]:
@@ -533,14 +546,14 @@ def _digest(f: Finding) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-def _block(lines: Sequence[str]) -> Optional[str]:
+def _block(lines: Sequence[str], budget: int = BUDGET) -> Optional[str]:
     if not lines:
         return None
     head = ("[nsit] Stale references. For each, propose fixing the reference in place "
             "(edit that line, or `nsit replace` the rule); don't add a new rule beside it:")
     shown, used = [], len(head)
     for i, line in enumerate(lines):
-        if used + len(line) + 3 > BUDGET:
+        if used + len(line) + 3 > budget:
             shown.append("- %d more not shown." % (len(lines) - i))
             break
         shown.append("- " + line)
@@ -582,9 +595,11 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
     return {"context": text} if text else None
 
 
-def resume_notice(root: Path, session: str) -> Optional[str]:
-    """What SessionStart told Claude on resume, once more (V4); cached, so no git calls
-    unless the repo changed since."""
+def resume_notice(root: Path, session: str, budget: int = BUDGET) -> Optional[str]:
+    """What SessionStart told Claude on resume, once more (V4), within budget; cached, so
+    no git calls unless the repo changed since. Too little budget leaves it for the next prompt."""
+    if budget < 300:
+        return None
     rec = env.read_state(root, session).get(SESSION_KEY)
     wanted = rec.get("resume_hashes") if isinstance(rec, dict) else None
     if not isinstance(wanted, list) or not wanted:
@@ -598,4 +613,4 @@ def resume_notice(root: Path, session: str) -> Optional[str]:
         env.update_state(root, fn, session=session)
     except (env.Unsafe, ValueError, OSError, RuntimeError):
         return None
-    return _block([notice(by_hash[h]) for h in wanted if h in by_hash])
+    return _block([notice(by_hash[h]) for h in wanted if h in by_hash], budget)
