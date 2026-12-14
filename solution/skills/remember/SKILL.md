@@ -1,7 +1,7 @@
 ---
 name: remember
 description: Use when the user states a decision, convention or correction for this project ("from now on", "always", "never", "don't", "we decided", "no, use…", "that's wrong"), when a different command fixed a failed one (a lesson), when a rule should end, or when a written project rule was broken. Records the rule with the nsit CLI so it comes back where it applies.
-allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *), Bash(nsit keep *)
+allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *), Bash(nsit keep *), Bash(nsit adopt *), Bash(nsit breach *)
 ---
 
 # Record a project rule
@@ -11,7 +11,7 @@ allowed-tools: Bash(nsit add *), Bash(nsit list), Bash(nsit similar *), Bash(nsi
 - **Decision or correction:** the user says how things are done here from now on, or corrects you.
 - **Lesson:** a command failed and a different command did the same job (`npm test` failed, `pnpm test` passed).
 - **Ending:** a rule no longer applies. Ask the user first, then `nsit end ID --reason "..."`. When nsit says a temporary rule "may be over", ask the user: end it with their OK, or run `nsit keep ID` to silence the notice until the evidence changes.
-- **Broken written rule:** a CLAUDE.md line was ignored; record it so it can be enforced (`nsit adopt FILE:LINE` once available).
+- **Broken rule:** the user says a rule or a CLAUDE.md line was broken. See "Broken rule" below.
 
 One-off instructions for the current task are not rules: skip them.
 
@@ -58,6 +58,21 @@ forbid_command: npm test
 enforce: advisory
 EOF
 ```
+
+## Broken rule
+
+A clear written prohibition ("Never run `npm install`") is enforced already: nsit pauses, then blocks after it is broken once. For any other rule the user says was broken:
+
+1. If it has no `forbid_*` or `requires` yet, give it one: `nsit adopt ID` (a memory rule) or `nsit adopt FILE:LINE` (an instruction line; nsit records a link, never the text), with `forbid_command:`, `forbid_path:` or `requires:` lines on stdin. For an instruction line with `requires:`, add the `command:` lines it must come before.
+2. `nsit breach ID`: from now on nsit blocks its breaking actions.
+
+```bash
+nsit adopt CLAUDE.md:12 <<'EOF'
+forbid_command: make deploy
+EOF
+```
+
+When nsit blocks an action, tell the user the rule and why. Only if they explicitly approve an exception, run `nsit allow ID`: it lets one such action through, in this session only. Run that action alone, one per command: a command that does it twice is denied whole.
 
 If nsit refuses, its message says why: fix the input or ask the user. Tell the user in one line what was recorded (the ID and title). `nsit list` shows the active rules.
 

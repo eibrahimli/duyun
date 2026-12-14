@@ -574,7 +574,8 @@ class SkillTest(CaptureCase):
         fields, _ = self.frontmatter()
         tools = [t.strip() for t in fields["allowed-tools"].split(",")]
         self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)",
-                                 "Bash(nsit keep *)"])  # keep: T08
+                                 "Bash(nsit keep *)", "Bash(nsit adopt *)",
+                                 "Bash(nsit breach *)"])  # keep: T08; adopt, breach: T09
 
     def test_body_covers_the_flow(self) -> None:
         _, body = self.frontmatter()

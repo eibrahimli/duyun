@@ -940,52 +940,88 @@ def end(root: Union[str, Path], rule_id: str, reason: str, by: str, evidence: Op
     _write(root, planner)
 
 
+def note(root: Union[str, Path], rule_id: str, text: str, now: Optional[float] = None) -> None:
+    """Append a dated note about rule_id to history (an exception used, D10), changing
+    nothing else. Its heading names the rule after other words, so it never reads as
+    the rule's own block. Raises Refused (nothing written)."""
+    _valid_id(rule_id)
+
+    def planner(view: _View, root: Path) -> _Plan:
+        nl = _nl(view.text[HISTORY])
+        entry = "## Exception for %s%s- used: %s · %s%s" % (rule_id, nl, _date(now), _one_line(text), nl)
+        verdict = _check([entry], root)
+        if verdict.status != secrets.CLEAN:
+            raise Refused("nsit: the history note was not saved, because it contains a secret (%s)."
+                          % ", ".join(verdict.reasons), status="secret")
+        return _Plan(rule_id, None, [(HISTORY, _append(view.text[HISTORY], entry, HISTORY))], None)
+
+    _write(root, planner)
+
+
 def set_field(root: Union[str, Path], rule_id: str, key: str, value: Any) -> Rule:
     """Set one `- key: value` line of a rule, keeping every other line as written.
     value is text, a list (requires, refs, distinct), or a Scope (scope, forbid).
     A hand-written rule keeps its heading (and so its derived ID). Returns the rule."""
+    return set_fields(root, rule_id, {key: value})
+
+
+def set_fields(root: Union[str, Path], rule_id: str, values: Dict[str, Any]) -> Rule:
+    """set_field for several keys, in one write: all are saved, or none."""
     _valid_id(rule_id)
-    if not isinstance(key, str) or not _KEY.match(key) or key in _NOT_SETTABLE:
-        raise ValueError("refused: field %r can't be set" % (key if isinstance(key, str) else type(key).__name__))
-    rendered = _render_value(key, value)
+    if not values:
+        raise ValueError("refused: no field to set")
+    rendered = {}  # type: Dict[str, str]
+    for key, value in values.items():
+        if not isinstance(key, str) or not _KEY.match(key) or key in _NOT_SETTABLE:
+            raise ValueError("refused: field %r can't be set" % (key if isinstance(key, str) else type(key).__name__))
+        rendered[key] = _render_value(key, value)
 
     def planner(view: _View, root: Path) -> _Plan:
         name, block = view.find(rule_id)
         text = view.text[name] or ""
         nl = _nl(text)
-        new_line = "- %s: %s" % (key, rendered)
-        verdict = _check([new_line], root)
+        verdict = _check(["- %s: %s" % kv for kv in rendered.items()], root)
         if verdict.status != secrets.CLEAN:
             raise Refused("nsit: not saved, because the value contains a secret (%s); nothing was written."
                           % ", ".join(verdict.reasons), status="secret")
-        out = []
-        replaced = False
-        skipping = False
-        for k, (_s, e, content) in enumerate(block.lines):
-            ending = text[_s:e][len(content):] or nl
-            if k == 0:
-                out.append(content + ending)
-                continue
-            f = _FIELD.match(content)
-            if skipping and content.strip() and not f and not _ITEM.match(content):
-                continue  # a continuation of the line being replaced
-            skipping = False
-            if f and f.group(1).lower() == key and not replaced:
-                prefix = content[:len(content) - len(content.lstrip())] + content.lstrip()[:1] + " "
-                out.append(prefix + "%s: %s" % (key, rendered) + ending)
-                replaced = skipping = True
-                continue
-            out.append(content + ending)
-        if not replaced:
-            if not out[-1].endswith("\n"):
-                out[-1] += nl
-            out.append(new_line + nl)
-        new_block = "".join(out)
-        if not text[block.start:block.end].endswith("\n") and replaced:
-            new_block = new_block[:-len(nl)] if new_block.endswith(nl) else new_block
+        new_block = text[block.start:block.end]
+        for key, value in rendered.items():
+            parsed = _parse(new_block)[0]
+            new_block = _set_line(new_block, parsed[0], key, value, nl)
         new_text = text[:block.start] + new_block + text[block.end:]
         parsed = [b for b in _parse(new_block)[0]]
         stored = _to_rule(parsed[0], rule_id, name) if parsed else None
         return _Plan(rule_id, None, [(name, new_text)], stored)
 
     return _write(root, planner)
+
+
+def _set_line(text: str, block: _Block, key: str, rendered: str, nl: str) -> str:
+    """text (one block) with its `- key:` line set to rendered, or the line added."""
+    new_line = "- %s: %s" % (key, rendered)
+    out = []
+    replaced = False
+    skipping = False
+    for k, (_s, e, content) in enumerate(block.lines):
+        ending = text[_s:e][len(content):] or nl
+        if k == 0:
+            out.append(content + ending)
+            continue
+        f = _FIELD.match(content)
+        if skipping and content.strip() and not f and not _ITEM.match(content):
+            continue  # a continuation of the line being replaced
+        skipping = False
+        if f and f.group(1).lower() == key and not replaced:
+            prefix = content[:len(content) - len(content.lstrip())] + content.lstrip()[:1] + " "
+            out.append(prefix + "%s: %s" % (key, rendered) + ending)
+            replaced = skipping = True
+            continue
+        out.append(content + ending)
+    if not replaced:
+        if not out[-1].endswith("\n"):
+            out[-1] += nl
+        out.append(new_line + nl)
+    new_block = "".join(out)
+    if not text[block.start:block.end].endswith("\n") and replaced:
+        new_block = new_block[:-len(nl)] if new_block.endswith(nl) else new_block
+    return new_block + text[block.end:]
