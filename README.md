@@ -1,4 +1,4 @@
-# never-say-it-twice
+# Duyun – Never Say It Twice
 
 A Claude Code plugin that gives Claude a project memory. While you work, it records the rules you agree on, along with who said them, when and why. It brings each rule back only in the folder, command or task it belongs to. It ends temporary rules when their condition is met and flags instructions that went stale when the code moved. When a rule keeps getting broken, it blocks the action. It never keeps a secret.
 
@@ -114,7 +114,7 @@ tests/             unit tests (unittest), run on /usr/bin/python3 3.9 and the ne
 dev/               test runner and the hook probe used to check Claude Code's real behaviour
 docs/              implementation plan, decisions and the verified hook behaviour
 try-plugin         Claude in another project with only this plugin loaded
-check              pre-hand-in checks
+check              plugin validation checks
 .worklog/          work log, one entry per reply
 ```
 
