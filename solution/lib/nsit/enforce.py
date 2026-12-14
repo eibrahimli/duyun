@@ -587,58 +587,60 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
     session = deliver._session(payload)
     if session is None:
         return None
-    rules = [r for r in _active(root, session) if r.enforce != "advisory" and _has_breaking(r)]
-    if not rules:
+    breakable = [r for r in _active(root, session) if _has_breaking(r)]
+    if not any(r.enforce != "advisory" for r in breakable):
         return None
-    if any(r.scope.paths for r in rules):
+    if any(r.scope.paths for r in breakable):
         paths = [deliver._part_paths(root, p) for p in parts]
     else:
         paths = [[] for _ in parts]
     current = env.read_state(root, session)
     track = _dict(current.get("deliver"))
-    hits = []  # type: List[Tuple[Any, List[int]]]
-    for rule in rules:
+    every = []  # type: List[Tuple[Any, List[int]]]
+    for rule in breakable:
         idx = _breaks(root, rule, tool, target, parts, paths, track)
         if idx:
-            hits.append((rule, idx))
+            every.append((rule, idx))
+    hits = [(r, idx) for r, idx in every if r.enforce != "advisory"]
     if not hits:
         return None
     agent = deliver._agent(payload)
-    allowed = {x.lower() for x in _strs(_dict(current.get(KEY)).get(ALLOWED))}
-    seen = deliver.shown(current, agent)
-    excused = [r for r, _ in hits if r.id.lower() in allowed]
-    blocked, notes = [], []  # type: List[Tuple[Any, List[str]]], List[str]
+    ready, notes = [], []  # type: List[Tuple[Any, List[str]]], List[str]
     gone = set()  # type: Set[str]
     for rule, _idx in hits:
-        if rule in excused or rule.enforce != "block":
+        if rule.enforce != "block":
             continue
         why_not = _still_applies(root, rule, session)  # git allowed here, before the lock
         if why_not is None:
-            blocked.append((rule, deliver._breaking(root, rule, tool, target, parts, paths, track)))
+            ready.append((rule, deliver._breaking(root, rule, tool, target, parts, paths, track)))
         elif why_not[0] == "expired":
             gone.add(rule.id)
             notes.append("[nsit] %s has ended: %s. It no longer applies." % (deliver._cite(rule), why_not[1]))
         else:
             gone.add(rule.id)
             notes.append("[nsit] Reminder, not blocked because %s: %s" % (why_not[1], deliver._line(rule)[2:]))
-    watch = [(r, idx) for r, idx in hits
-             if r not in excused and r.enforce != "block" and r.id not in gone and r.id in seen]
     tool_use = payload.get("tool_use_id")
     tool_use = tool_use if isinstance(tool_use, str) and env.KINDS["id"](tool_use) else None
-    used = []  # type: List[str]
+    box = {}  # type: Dict[str, Any]
 
     def change(state: Dict[str, Any]) -> Dict[str, Any]:
+        """Decide under the lock, on the state as it is now: an exception is used up by
+        one call only, and only by a call that neither a block nor a pause denies."""
         rec = _dict(state.get(KEY))
         left = _strs(rec.get(ALLOWED))
-        for rule in excused:
-            if any(_same(x, rule.id) for x in left):
-                left = [x for x in left if not _same(x, rule.id)]
-                used.append(rule.id)
+        seen = deliver.shown(state, agent)
+        excused = [r for r, _ in hits if r.id not in gone and any(_same(x, r.id) for x in left)]
+        blocked = [(r, todo) for r, todo in ready if r not in excused]
+        pausing = [r for r, _ in every if r.id not in seen and r not in excused]
+        used = [] if blocked or pausing else [r.id for r in excused]
+        left = [x for x in left if not any(_same(x, u) for u in used)]
         if left:
             rec[ALLOWED] = left
         else:
             rec.pop(ALLOWED, None)
-        if watch and tool_use:
+        watch = [(r, idx) for r, idx in hits
+                 if r.enforce != "block" and r.id not in gone and r.id not in used and r.id in seen]
+        if watch and tool_use and not blocked:
             watched = _dict(rec.get(WATCH))
             seq = (rec.get("seq") if isinstance(rec.get("seq"), int) else 0) + 1
             rec["seq"] = seq
@@ -653,11 +655,13 @@ def _enforce(payload: Dict[str, Any], root: Path, tool: str, target: Optional[st
             state[KEY] = rec
         # a blocked or excused rule counts as shown, so delivery doesn't pause for it too
         deliver._mark(deliver._track(state), agent, [r.id for r, _ in blocked] + used)
+        box.update(blocked=blocked, used=used)
         return state
     try:
         env.update_state(root, change, session=session)
     except (env.Unsafe, ValueError, OSError, RuntimeError):
-        used = []
+        box = {"blocked": ready, "used": []}  # nothing saved: no exception is used, and blocks stand
+    blocked, used = box.get("blocked") or [], box.get("used") or []
     for rid in used:  # used up in the session file first, then recorded (data-integrity.md)
         try:
             store.note(root, rid, "one exception approved by the user was used")
