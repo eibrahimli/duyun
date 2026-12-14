@@ -48,6 +48,8 @@ BY = "nsit"
 MAX_BRANCHES = 50                 # matching branches looked at, and remembered, per rule
 MAX_WALK = 5000                   # commits after the rule walked to find the merge
 BUDGET = 3.0                      # seconds of git work one check may start, so a hook stays quick
+START_BUDGET = 1500               # characters of SessionStart context (limit 8000; deliver uses 6000)
+BUDGET_OTHER = 800                # in PostToolUse (limit 4000; deliver uses 3000)
 GIT_MOVES = frozenset("merge pull fetch push checkout switch rebase reset commit".split())
 _GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 _FULL = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
@@ -227,6 +229,10 @@ class _Git:
         self._rows = None  # type: Optional[List[Tuple[str, str, str]]]
         self._read = False
         self._merge = None  # type: Optional[bool]
+        self._merged = {}  # type: Dict[str, Optional[Set[str]]]
+        self._in = {}  # type: Dict[Tuple[str, Tuple[str, ...]], Optional[bool]]
+        self._resolved = {}  # type: Dict[str, Optional[str]]
+        self._walks = {}  # type: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], Any]
 
     def late(self) -> bool:
         return self.deadline is not None and time.monotonic() > self.deadline
@@ -240,6 +246,38 @@ class _Git:
         if self._merge is None:
             self._merge = _merging(self.root)
         return self._merge
+
+    def _merged_into(self, top: str) -> Optional[Set[str]]:
+        """Tips of every branch reachable from top: one for-each-ref per target commit
+        answers "is this branch in the target?" for all branches of all rules."""
+        if top not in self._merged:
+            out = env.run_git(self.root, "for-each-ref", "--merged=" + top, "--format=%(objectname)",
+                              "refs/heads", "refs/remotes")
+            self._merged[top] = None if out is None else {c for c in out.split() if _FULL.match(c)}
+        return self._merged[top]
+
+    def contains(self, commit: str, tops: Sequence[str], is_tip: bool) -> Optional[bool]:
+        """Whether commit is in tops' history. is_tip: commit is a current branch tip,
+        so the for-each-ref lists answer it; else (and if they fail) one rev-list."""
+        if is_tip:
+            sets = [self._merged_into(t) for t in tops]
+            if all(x is not None for x in sets):
+                return any(commit in x for x in sets)  # type: ignore[operator]
+        key = (commit, tuple(tops))
+        if key not in self._in:
+            self._in[key] = _in(self.root, commit, tops)
+        return self._in[key]
+
+    def resolve(self, commit: str) -> Optional[str]:
+        if commit not in self._resolved:
+            self._resolved[commit] = _resolve(self.root, commit)
+        return self._resolved[commit]
+
+    def walk(self, tops: Sequence[str], bottoms: Sequence[str]) -> Optional[List[Tuple[str, List[str]]]]:
+        key = (tuple(tops), tuple(bottoms))
+        if key not in self._walks:
+            self._walks[key] = _walk(self.root, tops, bottoms)
+        return self._walks[key]
 
 
 # ---------------------------------------------------------------- observations
@@ -316,7 +354,7 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
     for tip in sorted(set(tips.values())):
         if git.late():
             return Outcome(UNCLEAR, None)
-        result = _in(root, tip, tops)
+        result = git.contains(tip, tops, is_tip=any(tips[n] == tip for n in current))
         if result is None and not any(tips[n] == tip for n in current) and _exists(root, tip) is False:
             # a deleted branch's tip that may be pruned, or git failing: not merged as far as
             # this check can tell, but never recorded as seen outside, which would prove a merge
@@ -345,11 +383,11 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
                                     "or abandoned work)" % (_names(gone), _short(tips[gone[0]]), target))
         return Outcome(ACTIVE, None)
     # every tip is in the target: prove each branch's merge came after the rule
-    recorded_full = _resolve(root, recorded) if recorded and recorded_name == target else None
+    recorded_full = git.resolve(recorded) if recorded and recorded_name == target else None
     bottoms = list(dict.fromkeys(([recorded_full] if recorded_full else []) + bottoms))
     if git.late():
         return Outcome(UNCLEAR, None)
-    walk = _walk(root, tops, bottoms) if bottoms else None
+    walk = git.walk(tops, bottoms) if bottoms else None
     merges = {}  # type: Dict[str, Optional[str]]
     proofs = []
     unproven = []
@@ -364,7 +402,7 @@ def _merged(git: _Git, rid: str, glob: str, target: Optional[str], recorded_name
         own = sorted({c for n, c in outside.items() if _base(n) == _base(name)})
         if own and git.late():
             return Outcome(UNCLEAR, None)  # out of time: no notice that may be wrong
-        seen_out = next((c for c in own if _in(root, c, [tip])), None)
+        seen_out = next((c for c in own if git.contains(c, [tip], is_tip=False)), None)
         if seen_out:
             proofs.append("%s at %s is in `%s`, and was seen outside it at %s" % (
                 _names([name]), _short(tip), target, _short(seen_out)))
@@ -629,45 +667,75 @@ def moves_refs(command: str, cwd: Optional[str]) -> bool:
     return False
 
 
+def _until_text(rule: Any) -> str:
+    return " ".join(rule.until.split())
+
+
 def _report(root: Path, session: Optional[str], ended: Sequence[Tuple[Any, str]],
-            partial: Sequence[Tuple[Any, str]]) -> Optional[Dict[str, Any]]:
-    """Context for Claude and a notice for the user; each partial notice once per session."""
+            partial: Sequence[Tuple[Any, str]], budget: int) -> Optional[Dict[str, Any]]:
+    """Context for Claude within budget characters, and a notice for the user. Each
+    partial-evidence notice comes once per session: only those shown are marked, so one
+    cut for space comes at a later check."""
+    context = []  # type: List[str]
+    used = 0
+
+    def fits(text: str, reserve: int) -> bool:
+        return used + len(text) + 2 + reserve <= budget
+
+    more_ended = 0
+    for k, (rule, evidence) in enumerate(ended):
+        text = "[nsit] Rule %s ended automatically (until: %s): %s. It is in history.md and no longer applies." % (
+            rule.id, _until_text(rule), evidence)
+        if more_ended or not fits(text, 120 if k + 1 < len(ended) else 0):
+            more_ended += 1
+            continue
+        context.append(text)
+        used += len(text) + 2
+    if more_ended:
+        text = "[nsit] %d more rule%s ended automatically; see history.md." % (more_ended, "" if more_ended == 1
+                                                                                else "s")
+        context.append(text)
+        used += len(text) + 2
     if partial and session is not None:
-        shown = []  # type: List[str]
+        box = []  # type: List[List[str]]
 
         def fn(state: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal used
             rec = state.get(KEY) if isinstance(state.get(KEY), dict) else {}
             have = [x for x in rec.get(NOTICED, []) if isinstance(x, str)] if isinstance(rec.get(NOTICED), list) else []
-            for rule, _ev in partial:
-                if rule.id not in have:
-                    have.append(rule.id)
-                    shown.append(rule.id)
+            due = [(r, ev) for r, ev in partial if r.id not in have]
+            texts = []
+            held = 0
+            for k, (rule, evidence) in enumerate(due):
+                text = ("[nsit] Rule %s (until: %s) may be over: %s. If the user confirms, end it with their OK "
+                        "(`nsit end %s --reason \"...\"`); `nsit keep %s` silences this until the evidence "
+                        "changes." % (rule.id, _until_text(rule), evidence, rule.id, rule.id))
+                if held or not fits(text, 130 if k + 1 < len(due) else 0):
+                    held += 1
+                    continue
+                texts.append(text)
+                used += len(text) + 2
+                have.append(rule.id)
+            if held:
+                texts.append("[nsit] %d more temporary rule%s may be over; `nsit list` shows them, and nsit "
+                             "mentions them again later." % (held, "" if held == 1 else "s"))
             rec[NOTICED] = have
             state[KEY] = rec
+            box.append(texts)
             return state
         try:
             env.update_state(root, fn, session=session)
         except (env.Unsafe, ValueError, OSError, RuntimeError):
-            shown = []
-        partial = [(r, ev) for r, ev in partial if r.id in shown]
-    else:
-        partial = []
-    context = []
-    notices = []
-    for rule, evidence in ended:
-        context.append("[nsit] Rule %s has ended: its condition (until: %s) is met: %s. It moved to "
-                       "history.md and no longer applies." % (rule.id, " ".join(rule.until.split()), evidence))
-        notices.append("nsit: rule %s ended automatically: %s." % (rule.id, evidence))
-    for rule, evidence in partial:
-        context.append("[nsit] Rule %s (until: %s) may be over: %s. If the user confirms the work is done, end "
-                       "it with their OK: `nsit end %s --reason \"...\"`. To silence this until the evidence "
-                       "changes, run `nsit keep %s`." % (rule.id, " ".join(rule.until.split()), evidence,
-                                                         rule.id, rule.id))
+            box = []
+        if box:
+            context += box[0]
     if not context:
         return None
     out = {"context": context}  # type: Dict[str, Any]
-    if notices:
-        out["notice"] = notices
+    if ended:
+        ids = [r.id for r, _ in ended]
+        out["notice"] = "nsit: %s ended automatically (until condition met); see history.md." % (
+            ", ".join(ids[:10]) + (" and %d more" % (len(ids) - 10) if len(ids) > 10 else ""))
     return out
 
 
@@ -676,7 +744,7 @@ def on_session_start(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, 
     if session is not None:
         env.export_var(SESSION_VAR, session)
     ended, partial = check(root, session=session)
-    return _report(root, session, ended, partial)
+    return _report(root, session, ended, partial, START_BUDGET)
 
 
 def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]]:
@@ -689,7 +757,7 @@ def on_post_tool(payload: Dict[str, Any], root: Path) -> Optional[Dict[str, Any]
         return None
     session = _session(payload)
     ended, partial = check(root, session=session)
-    return _report(root, session, ended, partial)
+    return _report(root, session, ended, partial, BUDGET_OTHER)
 
 
 def on_session_end(payload: Dict[str, Any], root: Path) -> None:

@@ -721,3 +721,55 @@ class SecondReviewTest(ExpiryCase):
         outcome = self.evaluate(rid)
         self.assertEqual(outcome.status, expiry.UNCLEAR)
         self.assertIn("feature/b", outcome.evidence)
+
+
+class ManyRulesTest(ExpiryCase):
+    """A project with many global and temporary rules."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_repo()
+
+    def many(self, n_global: int, n_unproven: int) -> list:
+        main = self.head("main")
+        perm = ["# Permanent rules", ""]
+        for i in range(n_global):
+            perm += ["## R-%06x: Follow house rule number %d" % (0x100000 + i, i), "- scope: global", ""]
+        temp = ["# Temporary rules", ""]
+        ids = []
+        for i in range(n_unproven):
+            self.git("branch", "work-%d" % i)  # at main: in the target, no proof
+            rid = "R-%06x" % (0x200000 + i)
+            ids.append(rid)
+            temp += ["## %s: Leave module %d alone" % (rid, i), "- scope: paths `mod%d/**`" % i,
+                     "- until: merged work-%d -> main (main at %s)" % (i, main[:12]), ""]
+        self.mem.mkdir(parents=True, exist_ok=True)
+        (self.mem / "permanent.md").write_text("\n".join(perm), encoding="utf-8")
+        (self.mem / "temporary.md").write_text("\n".join(temp), encoding="utf-8")
+        return ids
+
+    def test_notices_never_crowd_out_the_global_rules(self):
+        ids = self.many(10, 40)
+        context = self.start()
+        self.assertIn("[nsit] never-say-it-twice project memory", context)
+        self.assertEqual(context.count("Follow house rule number"), 10)
+        shown = [rid for rid in ids if rid in context]
+        self.assertTrue(shown)
+        self.assertLess(len(shown), 40)
+        self.assertIn("nsit list", context)
+        later = self.start(source="compact")  # notices cut off before are still due
+        self.assertTrue(any(rid in later for rid in ids if rid not in shown))
+        self.assertFalse(any(rid in later for rid in shown))
+
+    def test_a_check_makes_few_git_calls(self):
+        self.many(0, 30)
+        calls = []
+        real = env.run_git
+
+        def counting(root, *args, **kw):
+            calls.append(args[0])
+            return real(root, *args, **kw)
+        with mock.patch.object(env, "run_git", counting):
+            ended, partial = expiry.check(self.project)
+        self.assertEqual(len(partial), 30)
+        self.assertLess(len(calls), 15, calls)
