@@ -106,12 +106,17 @@ def project_root(start: Union[str, Path, None] = None) -> Path:
 def export_root(root: Union[str, Path]) -> None:
     """At SessionStart, export NSIT_PROJECT_ROOT through CLAUDE_ENV_FILE, which Claude
     Code sources before each Bash command, so `nsit` uses the hooks' root (V1)."""
+    export_var(ROOT_VAR, str(root))
+
+
+def export_var(name: str, value: str) -> None:
+    """Append `export NAME='value'` to CLAUDE_ENV_FILE (set only at SessionStart; one
+    file per session). Does nothing without it, or for a value with control characters."""
     env_file = os.environ.get("CLAUDE_ENV_FILE")
-    text = str(root)
-    if not env_file or _CTRL.search(text):
+    if not env_file or _CTRL.search(value) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name):
         return
     import shlex
-    line = "export %s=%s\n" % (ROOT_VAR, shlex.quote(text))
+    line = "export %s=%s\n" % (name, shlex.quote(value))
     try:
         fd = os.open(env_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "ab") as f:

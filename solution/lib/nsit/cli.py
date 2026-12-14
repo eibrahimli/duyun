@@ -3,6 +3,7 @@
     nsit add [--distinct ID|FILE:LINE]...          rule on stdin
     nsit replace ID|FILE:LINE [--distinct ...]...  rule on stdin; needs the user's approval
     nsit end ID --reason TEXT                      needs the user's approval
+    nsit keep ID                                   silence a temporary rule's "may be over" notice
     nsit list | similar TEXT | --version
 
 stdin holds ``key: value`` lines, one list item per repeated key (O3), or a JSON object
@@ -13,12 +14,13 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import sys
 import time
 from typing import TYPE_CHECKING
 
-from . import __version__, env, globs, secrets, similar, store
+from . import __version__, env, expiry, globs, secrets, similar, store
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,8 +34,8 @@ REPEATED = ("path", "command", "keyword", "forbid_path", "forbid_command", "requ
 KEYS = frozenset(SINGLE + REPEATED)
 WARN_LINES = 150
 USAGE = ("usage: nsit add [--distinct ID|FILE:LINE]... | replace ID|FILE:LINE [--distinct ...]... "
-         "| end ID --reason TEXT | list | similar TEXT | --version")
-LATER = frozenset({"adopt", "allow", "breach", "keep"})
+         "| end ID --reason TEXT | keep ID | list | similar TEXT | --version")
+LATER = frozenset({"adopt", "allow", "breach"})
 
 _KEY_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*:(.*)\Z", re.S)
 _CTRL = re.compile(r"[\x00-\x1f\x7f  ]")
@@ -186,7 +188,9 @@ def _patterns(fields: Dict[str, Union[str, List[str]]], key: str, kind: str) -> 
     return values
 
 
-def _until(text: str) -> Optional[str]:
+def _until(text: str, root: Path) -> Optional[str]:
+    """The until line as stored: `session` gets this session's ID and `merged` its
+    target and the target's current commit (T08)."""
     if not text:
         return None
     m = _UNTIL.match(text)
@@ -197,6 +201,12 @@ def _until(text: str) -> Optional[str]:
     if kind in ("session", "manual"):
         if rest:
             raise Refuse("nsit: `until: %s` takes nothing after it; nothing was saved." % kind)
+        if kind == "session":
+            sid = os.environ.get(expiry.SESSION_VAR, "")
+            if not env._SESSION_ID.match(sid):
+                raise Refuse("nsit: `until: session` works only inside a Claude Code session, which tells nsit "
+                             "its ID; nothing was saved.")
+            return "session " + sid
     elif kind == "date":
         try:
             datetime.datetime.strptime(rest, "%Y-%m-%d")
@@ -206,8 +216,19 @@ def _until(text: str) -> Optional[str]:
         problem = globs.pattern_error("path", rest.strip("`")) if rest else "a path is missing"
         if problem or any(c in rest for c in "*?["):
             raise Refuse("nsit: `until: %s` needs one file path inside the project; nothing was saved." % kind)
-    elif not rest or rest.startswith("->"):
-        raise Refuse("nsit: `until: merged` needs a branch, as `merged <branch> -> <target>`; nothing was saved.")
+    else:
+        parsed = expiry.parse_until("merged " + rest) if rest and not rest.startswith("->") else None
+        if parsed is None:
+            raise Refuse("nsit: `until: merged` needs a branch, as `merged <branch> -> <target>`; nothing was "
+                         "saved.")
+        _k, glob, target, recorded_name, recorded = parsed
+        if recorded or recorded_name:
+            raise Refuse("nsit: write `until: merged <branch> -> <target>` without the `(... at ...)` part: nsit "
+                         "records the target's commit itself. Nothing was saved.")
+        if globs.pattern_error("path", glob) or (target is not None and not env._is_branch(target)):
+            raise Refuse("nsit: `until: merged` needs a branch name or glob (`feature/*`, not `*`) and a target "
+                         "branch name; nothing was saved.")
+        return expiry.merged_until(root, glob, target)
     return "%s%s" % (kind, " " + rest if rest else "")
 
 
@@ -256,7 +277,12 @@ def _build(fields: Dict[str, Union[str, List[str]]], root: Path) -> store.Rule:
         raise Refuse("nsit: `requires` needs the commands it must come before, as `command:` lines; "
                      "nothing was saved.")
     refs = _patterns(fields, "ref", "path")
-    until = _until(_text(fields, "until", LIMITS["until"]))
+    raw_until = fields.get("until")
+    if isinstance(raw_until, str) and re.match(r"\s*(exists|missing)\s", raw_until, re.I) \
+            and re.search(r"[\x00-\x1f\x7f]|\s\s", raw_until.strip()[7:].strip()):
+        raise Refuse("nsit: `until: exists/missing` can't hold a path with repeated spaces or control characters: "
+                     "nsit would store a different path. Nothing was saved.")
+    until = _until(_text(fields, "until", LIMITS["until"]), root)
     enforce = _text(fields, "enforce", 20).lower()
     if enforce and enforce != "advisory":
         raise Refuse("nsit: `enforce` can only be `advisory` (for lessons); enforcement starts from a confirmed "
@@ -400,12 +426,45 @@ def _cmd_add(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) -> int
     rule = _build(fields, root)
     memory = store.load(root)
     distinct = _distinct(root, opts.get("distinct", []), memory)
-    _screen(root, rule, memory, distinct)
-    stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule))
+    hidden = _hidden(memory)
+    _screen(root, rule, memory, distinct + hidden, dup_ignore=hidden)
+    stored = store.add(root, rule._replace(distinct=distinct), check=_recheck(rule, hidden))
+    _hold_session(root, stored)
     name = store.TEMPORARY if stored.kind == "temporary" else store.PERMANENT
     _write("nsit: saved %s in %s/%s." % (stored.id, store.MEMORY_REL, name))
+    _observe(root, stored)
     _warn_size(root, name)
     return 0
+
+
+def _hidden(memory: store.Memory) -> Tuple[str, ...]:
+    """IDs of other sessions' `until: session` rules: they don't apply here, so a rule
+    like one of them is no duplicate."""
+    session = os.environ.get(expiry.SESSION_VAR)
+    return tuple(r.id for r in memory.rules if not expiry.applies(r, session))
+
+
+def _hold_session(root: Path, rule: store.Rule) -> None:
+    """Make sure the session file of a new `session` rule exists: a rule whose session
+    file is gone counts as ended (T08). SessionStart creates it; this covers a session
+    whose SessionStart couldn't. Runs after the save, so a refused save changes nothing."""
+    parsed = expiry.parse_until(rule.until) if rule.until else None
+    if parsed and parsed[0] == "session" and parsed[1]:
+        try:
+            env.update_state(root, lambda state: None, session=parsed[1])
+        except (env.Unsafe, ValueError, OSError, RuntimeError):
+            pass
+
+
+def _observe(root: Path, rule: store.Rule) -> None:
+    """Record the branches a new `until: merged` rule watches; best effort, since the
+    rule is saved already and its until line holds the target's commit."""
+    if not rule.until:
+        return
+    try:
+        expiry.observe(root, rule)
+    except Exception:  # noqa: BLE001 - the next check observes again
+        pass
 
 
 def _warn_size(root: Path, name: str) -> None:
@@ -433,8 +492,13 @@ def _cmd_replace(root: Path, args: Sequence[str], stdin: Optional[IO[bytes]]) ->
         linked = tuple(r.id for r in memory.rules if old.id.lower() in {d.lower() for d in r.distinct})
         # the new rule gets a new ID: carry the old one's pairs, both directions, so they stay distinct
         distinct = tuple(dict.fromkeys(old.distinct + linked + _distinct(root, opts.get("distinct", []), memory)))
-        _screen(root, rule, memory, (old.id,) + distinct, dup_ignore=(old.id,))
-        stored = store.replace(root, old.id, rule._replace(distinct=distinct), check=_recheck(rule, (old.id,)))
+        hidden = _hidden(memory)
+        _screen(root, rule, memory, (old.id,) + distinct + hidden, dup_ignore=(old.id,) + hidden)
+        stored = store.replace(root, old.id, rule._replace(distinct=distinct),
+                               check=_recheck(rule, (old.id,) + hidden))
+        _hold_session(root, stored)
+        _observe(root, stored)
+        expiry.forget(root, old.id)
         _write("nsit: replaced %s with %s; the old rule is in %s/%s." % (old.id, stored.id, store.MEMORY_REL,
                                                                           store.HISTORY))
         return 0
@@ -476,7 +540,20 @@ def _cmd_end(root: Path, args: Sequence[str]) -> int:
     if len(reason) > LIMITS["reason"]:
         raise Refuse("nsit: the reason is longer than %d characters; nothing was changed." % LIMITS["reason"])
     store.end(root, pos[0], reason, _git_name(root))
+    expiry.forget(root, pos[0])
     _write("nsit: ended %s; it is in %s/%s." % (pos[0], store.MEMORY_REL, store.HISTORY))
+    return 0
+
+
+def _cmd_keep(root: Path, args: Sequence[str]) -> int:
+    if len(args) != 1 or not _RULE_ID.match(args[0]):
+        raise Usage("usage: nsit keep ID")
+    rule = next((r for r in store.load(root).rules if r.id.lower() == args[0].lower()), None)
+    if rule is None:
+        raise Refuse("nsit: there is no active rule %s (check `nsit list`); nothing was changed." % args[0])
+    if not rule.until or not expiry.keep(root, rule):
+        raise Refuse("nsit: rule %s has no \"may be over\" notice to silence now; nothing was changed." % rule.id)
+    _write("nsit: the notice for %s is silenced until its evidence changes." % rule.id)
     return 0
 
 
@@ -558,7 +635,7 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
             return 0
         if cmd in LATER:
             raise Usage("nsit: `%s` is not available in this version." % cmd)
-        if cmd not in ("add", "replace", "end", "list", "similar"):
+        if cmd not in ("add", "replace", "end", "keep", "list", "similar"):
             raise Usage(USAGE)
         root = env.project_root()
         if cmd == "add":
@@ -567,6 +644,8 @@ def main(argv: List[str], stdin: Optional[IO[bytes]] = None) -> int:
             return _cmd_replace(root, args, stdin)
         if cmd == "end":
             return _cmd_end(root, args)
+        if cmd == "keep":
+            return _cmd_keep(root, args)
         if cmd == "list":
             return _cmd_list(root, args)
         return _cmd_similar(root, args)

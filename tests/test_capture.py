@@ -573,12 +573,20 @@ class SkillTest(CaptureCase):
     def test_allowed_tools_are_only_the_safe_subcommands(self) -> None:
         fields, _ = self.frontmatter()
         tools = [t.strip() for t in fields["allowed-tools"].split(",")]
-        self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)"])
+        self.assertEqual(tools, ["Bash(nsit add *)", "Bash(nsit list)", "Bash(nsit similar *)",
+                                 "Bash(nsit keep *)"])  # keep: T08
 
     def test_body_covers_the_flow(self) -> None:
         _, body = self.frontmatter()
         for needed in ("nsit similar", "nsit add", "--distinct", "nsit replace", "key: value", "JSON",
                        "enforce: advisory", "forbid_command", "until:", ".env", "other arguments"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, body)
+
+    def test_skill_asks_who_a_time_limited_rule_is_for(self) -> None:
+        """T08: "just for today" could mean this session or the whole project and team."""
+        _, body = self.frontmatter()
+        for needed in ("just for today", "ask the user", "only this session", "whole project", "teammates"):
             with self.subTest(needed=needed):
                 self.assertIn(needed, body)
 

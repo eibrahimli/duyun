@@ -447,7 +447,7 @@ class EndListVersionTests(CliCase):
         self.assertRegex(self.ok(self.nsit("--version")), r"\Ansit \d+\.\d+\.\d+\n\Z")
 
     def test_later_subcommands_are_usage_errors(self) -> None:
-        for sub in ("adopt", "allow", "breach", "keep"):
+        for sub in ("adopt", "allow", "breach"):  # keep arrived in T08
             self.assertEqual(self.nsit(sub, "R-abcdef").returncode, 2)
 
     def test_works_from_a_subfolder(self) -> None:
